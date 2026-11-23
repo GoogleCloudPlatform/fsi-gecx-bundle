@@ -1259,6 +1259,7 @@ def test_ces_refusal_with_money_facts_gets_speech_view_and_keeps_facts():
 @pytest.mark.parametrize("response", [
     {"text_output": []},
     {"text_output": ["not json"]},
+    {"text_output": [{"success": True}, {"success": True}]},
     {"output": "[]"},
     {"success": False, "error": "TRANSIENT_FAILURE"},
 ])

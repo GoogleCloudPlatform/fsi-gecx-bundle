@@ -166,7 +166,8 @@ def _money_payload(tool_response):
             continue
         value = tool_response[key]
         if isinstance(value, list):
-            value = value[0] if value else None
+            # Multi-part results pass through untouched.
+            value = value[0] if len(value) == 1 else None
         if isinstance(value, str):
             try:
                 value = json.loads(value)
