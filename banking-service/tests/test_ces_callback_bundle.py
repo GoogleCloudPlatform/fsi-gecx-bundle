@@ -1023,7 +1023,21 @@ def test_ces_read_tools_never_alter_pending_proposal_evidence(tool_name):
         assert variables[key] == value
     assert not variables.get("proposal_confirmation_turn_id")
 
+    # A grounded answer during a pending proposal must never reach OFFERED.
+    advance = _load("after_model_callbacks/advance_closeout_checkpoint.py")
+    advance.after_model_callback(
+        Context(variables=variables),
+        SimpleNamespace(content=SimpleNamespace(parts=[])),
+    )
+    assert variables.get("closeout_checkpoint_state") != "OFFERED"
+
     closeout = _load("before_tool_callbacks/enforce_closeout.py")
+    ended = closeout.before_tool_callback(
+        SimpleNamespace(name="end_session"),
+        {},
+        Context(invocation_id="turn-3", variables=dict(variables), user_text="bye"),
+    )
+    assert ended["error"] == "CLOSEOUT_CHECKPOINT_REQUIRED"
     refused = closeout.before_tool_callback(
         SimpleNamespace(name="transfer_to_agent"),
         {"agent_name": "Session Closeout Agent"},
@@ -1049,6 +1063,16 @@ def test_ces_grounded_knowledge_answer_opens_final_assistance_checkpoint():
         SimpleNamespace(content=SimpleNamespace(parts=[])),
     )
     assert variables["closeout_checkpoint_state"] == "OFFERED"
+
+    # The answer turn itself cannot hand off; a later customer turn is required.
+    closeout = _load("before_tool_callbacks/enforce_closeout.py")
+    same_turn = closeout.before_tool_callback(
+        SimpleNamespace(name="transfer_to_agent"),
+        {"agent_name": "Session Closeout Agent"},
+        Context(invocation_id="turn-1", variables=variables,
+                user_text="What is the late fee?"),
+    )
+    assert same_turn["error"] == "CLOSEOUT_HANDOFF_NOT_READY"
 
 
 @pytest.mark.parametrize("response", [

@@ -33,13 +33,19 @@ DEFAULT_RUNTIME_LANGUAGE_CODE = "en-US"
 DEFAULT_LANGUAGE_SELECTION_SOURCE = "default"
 MAX_GUIDANCE_SUMMARY_LENGTH = 8_000
 MAX_CREDIT_ACCOUNT_CONTEXT_LENGTH = 1_000
+MAX_CREDIT_ACCOUNT_FIELD_LENGTH = 80
+
+
+def _single_line(value: object) -> str:
+    """Collapse whitespace so a catalog value cannot forge extra prompt lines."""
+    return " ".join(str(value or "").split())[:MAX_CREDIT_ACCOUNT_FIELD_LENGTH]
 
 
 def _display_money(field: object) -> str | None:
     if isinstance(field, dict):
-        display_text = field.get("display_text")
-        if isinstance(display_text, str) and display_text.strip():
-            return display_text.strip()
+        display_text = _single_line(field.get("display_text"))
+        if display_text:
+            return display_text
     return None
 
 
@@ -47,8 +53,10 @@ def format_credit_account_context(credit_account: dict | None) -> str:
     """Render banking-authored card product and limit facts for the CES prompt."""
     if not isinstance(credit_account, dict) or not credit_account:
         return ""
-    product_name = credit_account.get("product_name") or credit_account.get("product_code")
-    product_code = credit_account.get("product_code")
+    product_name = _single_line(
+        credit_account.get("product_name") or credit_account.get("product_code")
+    )
+    product_code = _single_line(credit_account.get("product_code"))
     credit_limit = _display_money(credit_account.get("credit_limit"))
     available_credit = _display_money(credit_account.get("available_credit"))
     product_max = _display_money(credit_account.get("product_maximum_limit"))
