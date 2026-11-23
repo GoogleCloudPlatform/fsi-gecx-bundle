@@ -546,12 +546,15 @@ def test_failed_servicing_action_does_not_open_closeout_checkpoint():
         name="banking_service_mcp_toolset.commit_action_proposal"
     )
 
-    assert after_callback.after_tool_callback(
+    view = after_callback.after_tool_callback(
         tool,
         {},
         context,
         {"success": False, "error": "request rejected"},
-    ) is None
+    )
+    # The model-facing view preserves the banking failure verbatim.
+    assert view["success"] is False
+    assert view["error"] == "request rejected"
     assert variables["closeout_checkpoint_state"] == ""
     assert variables["closeout_originating_turn_id"] == ""
     assert variables["closeout_delegation_authorized"] is False
@@ -1160,3 +1163,64 @@ def test_ces_knowledge_answer_after_committed_fraud_review_can_open_closeout():
         {"output": {"success": True, "snippets": [{"cite_key": "k", "text_span": "x"}]}},
     )
     assert variables["closeout_checkpoint_state"] == "OFFER_PENDING"
+
+
+def test_ces_money_results_expose_only_active_locale_with_speech_guidance():
+    capture = _load("after_tool_callbacks/capture_proposal.py")
+    path = APP_DIR / "toolsets/banking_service_mcp_toolset/evaluation_fake_tools.py"
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    fakes = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fakes)
+    alert = fakes.fake_tool_call({"id": "get_open_fraud_alert"}, {}, None)
+    variables = {"runtime_language_code": "es-US"}
+
+    view = capture.after_tool_callback(
+        SimpleNamespace(name="banking_service_mcp_toolset.get_open_fraud_alert"),
+        {}, Context(invocation_id="turn-1", variables=variables), {"output": alert},
+    )
+
+    transactions = view["fraud_alert"]["suspicious_transactions"]
+    assert all("presentations" not in item for item in transactions)
+    assert all(item["presentation"]["transaction"]["locale"] == "es-US"
+               for item in transactions)
+    # Exact Money facts are preserved; only the locale fan-out is removed.
+    assert [item["money"] for item in transactions] == [
+        item["money"] for item in alert["fraud_alert"]["suspicious_transactions"]
+    ]
+    assert "point zero zero" in view["model_instruction"]
+    assert "cuatro dólares con noventa y nueve centavos" in view["model_instruction"]
+    # Protected state capture still ran on the unmodified banking payload.
+    assert variables["active_fraud_alert_id"] == "eval-alert-1"
+    # The original banking response object is not mutated.
+    assert "presentations" in alert["fraud_alert"]["suspicious_transactions"][0]
+
+
+def test_ces_limit_offer_view_requires_increase_amount_and_keeps_proposal_capture():
+    capture = _load("after_tool_callbacks/capture_proposal.py")
+    path = APP_DIR / "toolsets/banking_service_mcp_toolset/evaluation_fake_tools.py"
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    fakes = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fakes)
+    offer = fakes.fake_tool_call({"id": "prepare_action_proposal"}, {}, None)
+    variables = {}
+
+    view = capture.after_tool_callback(
+        SimpleNamespace(name="banking_service_mcp_toolset.prepare_action_proposal"),
+        {}, Context(invocation_id="turn-1", variables=variables), {"output": offer},
+    )
+
+    assert "increase amount from increase_amount" in view["model_instruction"]
+    assert view["increase_amount"] == offer["increase_amount"]
+    assert variables["proposal_id"] == "eval-limit-proposal-1"
+
+
+@pytest.mark.parametrize("tool_name", [
+    "search_knowledge", "get_transaction_history", "reverse_overdraft_fee", "transfer_to_agent",
+])
+def test_ces_non_money_tools_keep_original_response(tool_name):
+    capture = _load("after_tool_callbacks/capture_proposal.py")
+    assert capture.after_tool_callback(
+        SimpleNamespace(name=f"banking_service_mcp_toolset.{tool_name}"),
+        {}, Context(invocation_id="turn-1", variables={}),
+        {"output": {"success": True, "snippets": [], "data": []}},
+    ) is None

@@ -17,6 +17,31 @@ from __future__ import annotations
 import hashlib
 import json
 
+# Same technique as the ADK runtime (agent/money_locale.py): keep only the
+# active locale's banking presentation and put money-speech guidance next to
+# the money facts, where a long live session cannot drift away from it.
+_MONEY_SPEECH_INSTRUCTION = (
+    "Speak every amount the way a fluent banker would in the selected "
+    "language, for example 'four dollars and ninety-nine cents' and 'one "
+    "thousand four hundred ninety-nine dollars'; in Spanish, 'cuatro dólares "
+    "con noventa y nueve centavos' and 'mil cuatrocientos noventa y nueve "
+    "dólares'. For whole-dollar amounts never pronounce 'point zero zero', "
+    "'zero cents', 'punto', the letters of a currency code, or 'dollar sign'. "
+    "Keep every exact amount, currency, and merchant; never recalculate. "
+    "Written response text keeps numeric notation such as $4.99."
+)
+_LIMIT_OFFER_INSTRUCTION = (
+    " Say the current limit, the new limit, and the increase amount from "
+    "increase_amount, then ask whether to apply it."
+)
+_MONEY_TOOLS = (
+    "get_open_fraud_alert",
+    "review_fraud_selection",
+    "prepare_action_proposal",
+    "commit_action_proposal",
+    "decide_action_proposal",
+)
+
 _PROPOSAL_ACTIONS = {
     "propose_fraud_triage": "TRIAGE_FRAUD_CASE",
     "propose_card_reissue": "REISSUE_CARD",
@@ -114,7 +139,51 @@ def _mark_closeout_pending(callback_context) -> None:
     callback_context.variables["closeout_delegation_authorized"] = False
 
 
+def _select_presentation(value, locale):
+    """Return a copy keeping only the active locale's presentation."""
+    if isinstance(value, list):
+        return [_select_presentation(item, locale) for item in value]
+    if not isinstance(value, dict):
+        return value
+    result = {
+        key: _select_presentation(item, locale)
+        for key, item in value.items()
+        if key not in {"presentations", "speech_text"}
+    }
+    presentations = value.get("presentations")
+    if isinstance(presentations, dict):
+        selected = presentations.get(locale) or presentations.get("en-US")
+        if selected:
+            result["presentation"] = _select_presentation(selected, locale)
+    return result
+
+
+def _money_response(tool_name, payload, callback_context):
+    """Model-facing view of a money-bearing banking result, or None."""
+    if not any(tool_name.endswith(suffix) for suffix in _MONEY_TOOLS):
+        return None
+    if not isinstance(payload, dict) or not payload:
+        return None
+    locale = str(
+        callback_context.variables.get("runtime_language_code") or "en-US"
+    )
+    view = _select_presentation(payload, locale)
+    instruction = _MONEY_SPEECH_INSTRUCTION
+    if "increase_amount" in payload:
+        instruction += _LIMIT_OFFER_INSTRUCTION
+    view["model_instruction"] = instruction
+    return view
+
+
 def after_tool_callback(tool, input, callback_context, tool_response):
+    """Capture protected state, then return a locale-selected money view."""
+    _capture_after_tool(tool, input, callback_context, tool_response)
+    return _money_response(
+        str(tool.name or ""), _payload(tool_response), callback_context
+    )
+
+
+def _capture_after_tool(tool, input, callback_context, tool_response):
     """Capture banking-owned alert state and successful proposal responses."""
     tool_name = str(tool.name or "")
     payload = _payload(tool_response)
