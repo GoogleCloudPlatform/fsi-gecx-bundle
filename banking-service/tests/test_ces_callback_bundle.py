@@ -1234,11 +1234,19 @@ def _money_view(tool_name, response, variables=None):
     )
 
 
-def test_ces_limit_commit_with_increase_amount_never_asks_to_apply_again():
-    view = _money_view("commit_action_proposal", {"output": {
+def test_ces_limit_commit_success_passes_through_untouched():
+    assert _money_view("commit_action_proposal", {"output": {
         "success": True, "status": "COMMITTED", "action_type": "CREDIT_LIMIT_INCREASE",
         "increase_amount": {"amount_minor": 125000, "currency_code": "USD"},
         "credit_limit": {"amount_minor": 1125000, "currency_code": "USD"},
+    }}) is None
+
+
+def test_ces_commit_refusal_with_money_facts_gets_speech_view():
+    view = _money_view("commit_action_proposal", {"output": {
+        "success": False, "error": "ACTION_PRECONDITION_CHANGED",
+        "refusal_facts": {"reason_code": "BUREAU_DECLINED"},
+        "increase_amount": {"amount_minor": 125000, "currency_code": "USD"},
     }})
     assert "point zero zero" in view["model_instruction"]
     assert "whether to apply" not in view["model_instruction"]

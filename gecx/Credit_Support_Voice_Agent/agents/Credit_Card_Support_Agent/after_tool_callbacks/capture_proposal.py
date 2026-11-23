@@ -185,8 +185,13 @@ def _money_response(tool_name, tool_response, callback_context):
     if not payload:
         return None
     # Bare protocol errors carry no amounts; leave them untouched.
-    if not (payload.get("success") is True
-            or "refusal_facts" in payload or "counteroffer" in payload):
+    has_refusal_money = "refusal_facts" in payload or "counteroffer" in payload
+    if not (payload.get("success") is True or has_refusal_money):
+        return None
+    # A successful commit is followed by the closeout checkpoint. Measured
+    # SCRAPI runs showed extra guidance on that result suppressing the
+    # closeout agent's farewell, so successful commits pass through untouched.
+    if tool_name.endswith("commit_action_proposal") and not has_refusal_money:
         return None
     locale = str(
         callback_context.variables.get("runtime_language_code") or "en-US"
