@@ -381,3 +381,45 @@ def test_safe_identity_contains_only_resource_provenance() -> None:
     assert identity["app_version"].endswith("/version-1")
     assert "session_capability" not in identity
     assert "customer_id" not in identity
+
+
+def _callback_rewritten(conversation: dict[str, object]) -> dict[str, object]:
+    """Log shape when a CES after-tool callback returns the result directly."""
+    import copy
+    import json
+
+    rewritten = copy.deepcopy(conversation)
+    for turn in rewritten["turns"]:
+        for message in turn["messages"]:
+            for chunk in message["chunks"]:
+                response = (chunk.get("toolResponse") or {}).get("response")
+                outputs = (response or {}).get("text_output")
+                if not outputs:
+                    continue
+                first = outputs[0]
+                result = json.loads(first) if isinstance(first, str) else dict(first)
+                result["model_instruction"] = "Speak amounts naturally."
+                chunk["toolResponse"]["response"] = result
+    return rewritten
+
+
+def test_callback_rewritten_tool_responses_normalize_identically() -> None:
+    original = normalize_ces_conversation(_conversation())
+    rewritten = normalize_ces_conversation(_callback_rewritten(_conversation()))
+
+    assert rewritten == original
+    assert evaluate_trajectory(rewritten, _expectation()).passed is True
+
+
+def test_output_wrapped_tool_response_is_parsed() -> None:
+    conversation = _conversation()
+    for message in conversation["turns"][0]["messages"]:
+        for chunk in message["chunks"]:
+            response = (chunk.get("toolResponse") or {}).get("response")
+            outputs = (response or {}).get("text_output")
+            if outputs:
+                chunk["toolResponse"]["response"] = {"output": outputs[0]}
+
+    assert normalize_ces_conversation(conversation) == normalize_ces_conversation(
+        _conversation()
+    )

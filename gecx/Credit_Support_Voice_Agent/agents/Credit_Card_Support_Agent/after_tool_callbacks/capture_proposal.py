@@ -36,10 +36,9 @@ _LIMIT_OFFER_INSTRUCTION = (
 )
 _MONEY_TOOLS = (
     "get_open_fraud_alert",
-    "review_fraud_selection",
+    "propose_fraud_triage",
     "prepare_action_proposal",
     "commit_action_proposal",
-    "decide_action_proposal",
 )
 
 _PROPOSAL_ACTIONS = {
@@ -158,19 +157,49 @@ def _select_presentation(value, locale):
     return result
 
 
-def _money_response(tool_name, payload, callback_context):
+def _money_payload(tool_response):
+    """Logical banking result for the model view; {} for unparsed envelopes."""
+    if not isinstance(tool_response, dict):
+        return {}
+    for key in ("output", "text_output"):
+        if key not in tool_response:
+            continue
+        value = tool_response[key]
+        if isinstance(value, list):
+            value = value[0] if value else None
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                value = None
+        return value if isinstance(value, dict) else {}
+    return tool_response
+
+
+def _money_response(tool_name, tool_response, callback_context):
     """Model-facing view of a money-bearing banking result, or None."""
     if not any(tool_name.endswith(suffix) for suffix in _MONEY_TOOLS):
         return None
-    if not isinstance(payload, dict) or not payload:
+    payload = _money_payload(tool_response)
+    if not payload:
+        return None
+    # Bare protocol errors carry no amounts; leave them untouched.
+    if not (payload.get("success") is True
+            or "refusal_facts" in payload or "counteroffer" in payload):
         return None
     locale = str(
         callback_context.variables.get("runtime_language_code") or "en-US"
     )
     view = _select_presentation(payload, locale)
     instruction = _MONEY_SPEECH_INSTRUCTION
-    if "increase_amount" in payload:
+    if (tool_name.endswith("prepare_action_proposal")
+            and payload.get("success") is True
+            and "increase_amount" in payload):
         instruction += _LIMIT_OFFER_INSTRUCTION
+    existing = view.get("model_instruction")
+    if isinstance(existing, str) and existing.strip():
+        # Never replace banking-authored guidance; add to it.
+        instruction = f"{existing.strip()} {instruction}"
     view["model_instruction"] = instruction
     return view
 
@@ -178,9 +207,7 @@ def _money_response(tool_name, payload, callback_context):
 def after_tool_callback(tool, input, callback_context, tool_response):
     """Capture protected state, then return a locale-selected money view."""
     _capture_after_tool(tool, input, callback_context, tool_response)
-    return _money_response(
-        str(tool.name or ""), _payload(tool_response), callback_context
-    )
+    return _money_response(str(tool.name or ""), tool_response, callback_context)
 
 
 def _capture_after_tool(tool, input, callback_context, tool_response):

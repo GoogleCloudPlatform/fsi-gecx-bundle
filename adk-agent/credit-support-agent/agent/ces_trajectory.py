@@ -65,7 +65,17 @@ def _tool_name(payload: dict[str, Any]) -> str:
 
 
 def _tool_outputs(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    raw_outputs = (payload.get("response") or {}).get("text_output") or []
+    response = payload.get("response") or {}
+    if not isinstance(response, dict):
+        return []
+    if "text_output" in response:
+        raw_outputs = response.get("text_output") or []
+    elif "output" in response:
+        raw_outputs = [response.get("output")]
+    else:
+        # CES logs a callback-returned or fake-mode result directly as the
+        # response object rather than inside a remote MCP envelope.
+        raw_outputs = [response] if response else []
     outputs: list[dict[str, Any]] = []
     for raw in raw_outputs:
         if isinstance(raw, dict):

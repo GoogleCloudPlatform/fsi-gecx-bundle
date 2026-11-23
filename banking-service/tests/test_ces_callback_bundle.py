@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -546,15 +547,13 @@ def test_failed_servicing_action_does_not_open_closeout_checkpoint():
         name="banking_service_mcp_toolset.commit_action_proposal"
     )
 
-    view = after_callback.after_tool_callback(
+    # A bare protocol error carries no amounts, so the response is untouched.
+    assert after_callback.after_tool_callback(
         tool,
         {},
         context,
         {"success": False, "error": "request rejected"},
-    )
-    # The model-facing view preserves the banking failure verbatim.
-    assert view["success"] is False
-    assert view["error"] == "request rejected"
+    ) is None
     assert variables["closeout_checkpoint_state"] == ""
     assert variables["closeout_originating_turn_id"] == ""
     assert variables["closeout_delegation_authorized"] is False
@@ -1224,3 +1223,73 @@ def test_ces_non_money_tools_keep_original_response(tool_name):
         {}, Context(invocation_id="turn-1", variables={}),
         {"output": {"success": True, "snippets": [], "data": []}},
     ) is None
+
+
+def _money_view(tool_name, response, variables=None):
+    capture = _load("after_tool_callbacks/capture_proposal.py")
+    return capture.after_tool_callback(
+        SimpleNamespace(name=f"banking_service_mcp_toolset.{tool_name}"),
+        {}, Context(invocation_id="turn-1", variables=variables if variables is not None else {}),
+        response,
+    )
+
+
+def test_ces_limit_commit_with_increase_amount_never_asks_to_apply_again():
+    view = _money_view("commit_action_proposal", {"output": {
+        "success": True, "status": "COMMITTED", "action_type": "CREDIT_LIMIT_INCREASE",
+        "increase_amount": {"amount_minor": 125000, "currency_code": "USD"},
+        "credit_limit": {"amount_minor": 1125000, "currency_code": "USD"},
+    }})
+    assert "point zero zero" in view["model_instruction"]
+    assert "whether to apply" not in view["model_instruction"]
+
+
+def test_ces_refusal_with_money_facts_gets_speech_view_and_keeps_facts():
+    refusal = {
+        "success": False, "error": "PROPOSAL_POLICY_REJECTED",
+        "reason_code": "ABOVE_PRODUCT_MAXIMUM", "retryable": False,
+        "refusal_facts": {"product_maximum": {"amount_minor": 1500000, "currency_code": "USD"}},
+        "counteroffer": {"offered_limit": 1500000, "requested_limit": 2000000},
+    }
+    view = _money_view("prepare_action_proposal", {"output": refusal})
+    assert {key: view[key] for key in refusal} == refusal
+    assert "whether to apply" not in view["model_instruction"]
+
+
+@pytest.mark.parametrize("response", [
+    {"text_output": []},
+    {"text_output": ["not json"]},
+    {"output": "[]"},
+    {"success": False, "error": "TRANSIENT_FAILURE"},
+])
+def test_ces_money_view_leaves_unparsed_or_bare_errors_untouched(response):
+    assert _money_view("get_open_fraud_alert", response) is None
+
+
+def test_ces_money_view_decodes_json_text_output():
+    payload = {"success": True, "fraud_alert": {"fraud_alert_id": "a"}}
+    view = _money_view("get_open_fraud_alert", {"text_output": [json.dumps(payload)]})
+    assert view["fraud_alert"] == payload["fraud_alert"]
+    assert "model_instruction" in view
+
+
+def test_ces_money_view_appends_to_banking_authored_instruction():
+    view = _money_view("prepare_action_proposal", {"output": {
+        "success": True, "proposal_id": "p", "customer_safe_summary": "s",
+        "action_type": "REISSUE_CARD", "model_instruction": "Bank guidance first.",
+    }})
+    assert view["model_instruction"].startswith("Bank guidance first. ")
+    assert "point zero zero" in view["model_instruction"]
+
+
+def test_ces_fraud_triage_proposal_money_facts_are_locale_selected():
+    path = APP_DIR / "toolsets/banking_service_mcp_toolset/evaluation_fake_tools.py"
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    fakes = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fakes)
+    proposal = fakes.fake_tool_call({"id": "propose_fraud_triage"}, {}, None)
+    view = _money_view("propose_fraud_triage", {"output": proposal},
+                       {"runtime_language_code": "fr-CA"})
+    assert all("presentations" not in item for item in view["money_facts"])
+    assert all(item["presentation"]["transaction"]["locale"] == "fr-CA"
+               for item in view["money_facts"])
