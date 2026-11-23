@@ -50,3 +50,5 @@ toolsets:
   - commit_action_proposal
   - decide_action_proposal
   - reverse_overdraft_fee
+  - get_transaction_history
+  - search_knowledge

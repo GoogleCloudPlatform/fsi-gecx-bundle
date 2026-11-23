@@ -140,6 +140,18 @@ def after_tool_callback(tool, input, callback_context, tool_response):
             _clear_closeout_checkpoint(callback_context)
         return None
 
+    if tool_name.endswith("search_knowledge"):
+        # A grounded answer completes an informational request, so it opens
+        # the same final-assistance checkpoint as a direct servicing action.
+        # It never touches proposal state; closeout still refuses while a
+        # proposal is pending.
+        snippets = payload.get("snippets")
+        if payload.get("success") is True and isinstance(snippets, list) and snippets:
+            _mark_closeout_pending(callback_context)
+        else:
+            _clear_closeout_checkpoint(callback_context)
+        return None
+
     if tool_name.endswith("get_open_fraud_alert"):
         alert = payload.get("fraud_alert")
         if payload.get("success") is True and isinstance(alert, dict):

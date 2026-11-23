@@ -32,6 +32,42 @@ DEFAULT_LANGUAGE_CODE = "en"
 DEFAULT_RUNTIME_LANGUAGE_CODE = "en-US"
 DEFAULT_LANGUAGE_SELECTION_SOURCE = "default"
 MAX_GUIDANCE_SUMMARY_LENGTH = 8_000
+MAX_CREDIT_ACCOUNT_CONTEXT_LENGTH = 1_000
+
+
+def _display_money(field: object) -> str | None:
+    if isinstance(field, dict):
+        display_text = field.get("display_text")
+        if isinstance(display_text, str) and display_text.strip():
+            return display_text.strip()
+    return None
+
+
+def format_credit_account_context(credit_account: dict | None) -> str:
+    """Render banking-authored card product and limit facts for the CES prompt."""
+    if not isinstance(credit_account, dict) or not credit_account:
+        return ""
+    product_name = credit_account.get("product_name") or credit_account.get("product_code")
+    product_code = credit_account.get("product_code")
+    credit_limit = _display_money(credit_account.get("credit_limit"))
+    available_credit = _display_money(credit_account.get("available_credit"))
+    product_max = _display_money(credit_account.get("product_maximum_limit"))
+    lines = []
+    if product_name:
+        if product_code and product_code != product_name:
+            lines.append(f"- Card product: {product_name} ({product_code}).")
+        else:
+            lines.append(f"- Card product: {product_name}.")
+    if credit_limit:
+        if available_credit:
+            lines.append(
+                f"- Starting credit limit: {credit_limit} (available credit: {available_credit})."
+            )
+        else:
+            lines.append(f"- Starting credit limit: {credit_limit}.")
+    if product_max:
+        lines.append(f"- Card product maximum credit limit: {product_max}.")
+    return "\n".join(lines)[:MAX_CREDIT_ACCOUNT_CONTEXT_LENGTH]
 
 
 class CesSessionBootstrapError(ValueError):
@@ -57,6 +93,7 @@ class CesSessionBootstrap:
     language_code: str = DEFAULT_LANGUAGE_CODE
     runtime_language_code: str = DEFAULT_RUNTIME_LANGUAGE_CODE
     language_selection_source: str = DEFAULT_LANGUAGE_SELECTION_SOURCE
+    credit_account_context: str = ""
 
     def ces_variables(self, *, session_capability: str) -> dict:
         """Return declared, bounded CES variables sent before ``sys.welcome``."""
@@ -73,6 +110,9 @@ class CesSessionBootstrap:
             "has_active_fraud_alert": self.has_active_fraud_alert,
             "fraud_support_guidance_summary": self.guidance_summary[
                 :MAX_GUIDANCE_SUMMARY_LENGTH
+            ],
+            "credit_account_context": self.credit_account_context[
+                :MAX_CREDIT_ACCOUNT_CONTEXT_LENGTH
             ],
             "ces_app_id": self.ces_app_id,
             "ces_version_or_deployment_id": self.ces_version_or_deployment_id,
@@ -163,6 +203,9 @@ def build_ces_session_bootstrap(
         entry_reason=str(voice_context.get("entry_reason") or "general_support"),
         has_active_fraud_alert=bool(voice_context.get("has_active_fraud_alert", False)),
         guidance_summary=str(guidance.get("agent_guidance_summary") or ""),
+        credit_account_context=format_credit_account_context(
+            voice_context.get("credit_account")
+        ),
         ces_app_id=app_id,
         ces_version_or_deployment_id=version_or_deployment_id,
     )

@@ -40,6 +40,8 @@ def fake_tool_call(tool, input, callback_context):
         "record_playbook_decision",
         "prepare_action_proposal",
         "commit_action_proposal",
+        "get_transaction_history",
+        "search_knowledge",
     )
     tool_id = next(
         (
@@ -491,6 +493,53 @@ def fake_tool_call(tool, input, callback_context):
             "available_credit": {"amount_minor": 1090000, "currency_code": "USD"},
             "message": "Your credit limit is now $11,250.00.",
         }
+    elif tool_id == "get_transaction_history":
+        output = {
+            "success": True,
+            "data": [
+                {
+                    "id": "eval-txn-late-fee-1",
+                    "transaction_id": "eval-txn-late-fee-1",
+                    "authorization_id": None,
+                    "description": "LATE_FEE",
+                    "money": {"amount_minor": -4000, "currency_code": "USD"},
+                    "billing_money": {"amount_minor": -4000, "currency_code": "USD"},
+                    "pending": False,
+                    "posted_at": "2026-11-02T09:00:00+00:00",
+                    "timestamp": "2026-11-02T09:00:00+00:00",
+                },
+                {
+                    "id": "eval-txn-grocery-1",
+                    "transaction_id": "eval-txn-grocery-1",
+                    "authorization_id": None,
+                    "description": "WHOLE FOODS MARKET",
+                    "money": {"amount_minor": -8642, "currency_code": "USD"},
+                    "billing_money": {"amount_minor": -8642, "currency_code": "USD"},
+                    "pending": False,
+                    "posted_at": "2026-10-30T18:20:00+00:00",
+                    "timestamp": "2026-10-30T18:20:00+00:00",
+                },
+            ],
+            "total_available": 2,
+            "truncated": False,
+        }
+    elif tool_id == "search_knowledge":
+        output = {
+            "success": True,
+            "snapshot_id": "eval-knowledge-snapshot",
+            "snippets": [
+                {
+                    "cite_key": "eval-card-terms-1",
+                    "doc_id": "eval-card-terms",
+                    "section_id": "fees",
+                    "citation": "Evaluation card terms, Fees",
+                    "text_span": (
+                        "The late payment fee is up to USD 40.00. There is no "
+                        "annual fee on this evaluation card product."
+                    ),
+                }
+            ],
+        }
     else:
         return None
     # ToolFakeConfig callbacks return the tool's logical response directly.
@@ -530,3 +579,11 @@ def fake_commit_wallet_provisioning(tool, input, callback_context):
 
 def fake_decide_action_proposal(tool, input, callback_context):
     return fake_tool_call({"id": "decide_action_proposal"}, input, callback_context)
+
+
+def fake_get_transaction_history(tool, input, callback_context):
+    return fake_tool_call({"id": "get_transaction_history"}, input, callback_context)
+
+
+def fake_search_knowledge(tool, input, callback_context):
+    return fake_tool_call({"id": "search_knowledge"}, input, callback_context)

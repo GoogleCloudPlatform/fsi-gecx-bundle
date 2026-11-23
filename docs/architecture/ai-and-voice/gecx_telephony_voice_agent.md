@@ -92,6 +92,18 @@ The `Credit_Card_Support_Agent` callback chain keeps consent state outside the p
 
 The model can attempt a blocked tool call, but the callback returns `PROTECTED_CONFIRMATION_REQUIRED` before the banking or evaluation fake tool executes.
 
+### Read-only tools and informational answers
+
+The agent shares the ADK runtime's read surface: `get_transaction_history` (customer-reported activity and fee lookup) and `search_knowledge` (curated card product and policy snippets). Both are unordered reads. Callbacks never let them create, present, confirm, or clear a proposal. A successful `search_knowledge` call with at least one snippet opens the same final-assistance closeout checkpoint as `reverse_overdraft_fee`; an empty or failed lookup clears it. Closeout still refuses while a proposal is pending.
+
+Banking-authored card product, starting limit, available credit, and product maximum reach the prompt through the bounded `credit_account_context` session variable, built from the same voice context as the ADK runtime.
+
+### Model and language policy
+
+- The app and both agents pin `gemini-3.1-flash-live`, the newest live model available in CX Agent Studio. The ADK runtime uses `gemini-3.8-live`, which CES does not yet offer.
+- `set_conversation_language` is the only path that changes the session language. It also re-arms proposal confirmation and drives the UI's `VOICE_LANGUAGE_CHANGED` event. `enableMultilingualSupport` is `false` because CES's prebuilt multilingual instructions would switch language implicitly, bypassing those guards.
+- `supportedLanguageCodes` lists the regional locales from `utils/support_locale.py`. An unspecified Spanish request selects `es-US`, which is GA for CX Agent Studio voice; `es-MX` and `it-IT` are Preview for voice.
+
 ---
 
 ## ⚠️ 3. Key Gotchas & Solutions

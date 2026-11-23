@@ -15,17 +15,26 @@
 name: de51bcc7-fb3b-4a40-9b97-f52bcb0a0622
 displayName: Credit_Support_Voice_Agent
 rootAgent: Credit Card Support Agent
+# gemini-3.1-flash-live is the newest native-audio live model offered by CX
+# Agent Studio (checked 2026-11-23). gemini-3.8-live, used by the ADK runtime,
+# is not yet available in CES. Keep app and agent model pins in sync.
 modelSettings:
   model: gemini-3.1-flash-live
+# Language selection has one authority: the set_conversation_language tool,
+# which also re-arms proposal confirmation. CES prebuilt multilingual
+# instructions would switch language implicitly, so they stay disabled.
 languageSettings:
-  defaultLanguageCode: en
+  defaultLanguageCode: en-US
   supportedLanguageCodes:
-  - es
-  - fr
-  - de
-  - pt
-  - it
-  enableMultilingualSupport: true
+  - es-US
+  - es-MX
+  - es-ES
+  - fr-CA
+  - fr-FR
+  - de-DE
+  - pt-BR
+  - it-IT
+  enableMultilingualSupport: false
 loggingSettings:
   conversationLoggingSettings:
     retentionWindow: 31536000s
@@ -87,6 +96,10 @@ variableDeclarations:
     type: BOOLEAN
 - name: fraud_support_guidance_summary
   description: Bounded, catalog-grounded support guidance for this session.
+  schema:
+    type: STRING
+- name: credit_account_context
+  description: Banking-authored card product, starting credit limit, available credit, and product maximum limit.
   schema:
     type: STRING
 - name: ces_app_id

@@ -626,6 +626,18 @@ def test_voice_bundle_has_safe_idle_redaction_and_mcp_references():
     )
 
     assert app["modelSettings"]["model"] == "gemini-3.1-flash-live"
+    language_settings = app["languageSettings"]
+    # The language tool is the single switch authority; CES prebuilt
+    # multilingual instructions would switch implicitly and skip reconfirmation.
+    assert language_settings["enableMultilingualSupport"] is False
+    assert language_settings["defaultLanguageCode"] == "en-US"
+    assert set(language_settings["supportedLanguageCodes"]) == {
+        "es-US", "es-MX", "es-ES", "fr-CA", "fr-FR", "de-DE", "pt-BR", "it-IT",
+    }
+    assert "For an unspecified Spanish request, use es-US" in instruction
+    assert "{credit_account_context}" in instruction
+    assert "`search_knowledge`" in instruction
+    assert "`get_transaction_history`" in instruction
     assert app["audioProcessingConfig"]["inactivityTimeout"] == "300s"
     assert "synthesizeSpeechConfigs" not in app["audioProcessingConfig"]
     assert app["loggingSettings"]["redactionConfig"]["enableRedaction"] is True
@@ -633,6 +645,7 @@ def test_voice_bundle_has_safe_idle_redaction_and_mcp_references():
         declaration["name"] for declaration in app["variableDeclarations"]
     }
     assert "session_capability" in declared_variables
+    assert "credit_account_context" in declared_variables
     assert "user_token" not in declared_variables
     assert "active_fraud_alert_id" in declared_variables
     assert "fraud_selection_pending" not in declared_variables
@@ -710,6 +723,8 @@ def test_voice_bundle_has_safe_idle_redaction_and_mcp_references():
         "decide_action_proposal",
         "commit_action_proposal",
         "reverse_overdraft_fee",
+        "get_transaction_history",
+        "search_knowledge",
     }
     assert set(agent["toolsets"][0]["toolIds"]).isdisjoint(
         {
@@ -977,3 +992,102 @@ def test_generic_ces_proposal_preserves_later_turn_evidence_for_new_action():
     assert before.before_tool_callback(tool, {"proposal_id": "proposal-1"}, context) is None
     capture.after_tool_callback(tool, {}, context, {"output": {"success": True}})
     assert not variables.get("proposal_id")
+
+
+_PENDING_PROPOSAL = {
+    "proposal_id": "proposal-1",
+    "proposal_action_type": "CREDIT_LIMIT_INCREASE",
+    "proposal_originating_turn_id": "turn-1",
+    "proposal_presentation_turn_id": "turn-1",
+    "proposal_customer_safe_summary": "Increase your limit.",
+    "proposal_commit_attempted": False,
+}
+
+
+@pytest.mark.parametrize("tool_name", ["search_knowledge", "get_transaction_history"])
+def test_ces_read_tools_never_alter_pending_proposal_evidence(tool_name):
+    before = _load("before_tool_callbacks/enforce_proposal_context.py")
+    capture = _load("after_tool_callbacks/capture_proposal.py")
+    variables = dict(_PENDING_PROPOSAL)
+    tool = SimpleNamespace(name=f"banking_service_mcp_toolset.{tool_name}")
+    context = Context(invocation_id="turn-2", variables=variables, user_text="yes")
+
+    assert before.before_tool_callback(tool, {}, context) is None
+    capture.after_tool_callback(tool, {}, context, {"output": {
+        "success": True,
+        "snippets": [{"cite_key": "k", "text_span": "Fee is USD 40.00."}],
+        "data": [],
+    }})
+
+    for key, value in _PENDING_PROPOSAL.items():
+        assert variables[key] == value
+    assert not variables.get("proposal_confirmation_turn_id")
+
+    closeout = _load("before_tool_callbacks/enforce_closeout.py")
+    refused = closeout.before_tool_callback(
+        SimpleNamespace(name="transfer_to_agent"),
+        {"agent_name": "Session Closeout Agent"},
+        Context(invocation_id="turn-3", variables=variables),
+    )
+    assert refused["error"] == "PROPOSAL_DECISION_REQUIRED"
+
+
+def test_ces_grounded_knowledge_answer_opens_final_assistance_checkpoint():
+    capture = _load("after_tool_callbacks/capture_proposal.py")
+    advance = _load("after_model_callbacks/advance_closeout_checkpoint.py")
+    variables = {}
+    tool = SimpleNamespace(name="banking_service_mcp_toolset.search_knowledge")
+    capture.after_tool_callback(tool, {"query": "late fee"}, Context(
+        invocation_id="turn-1", variables=variables, user_text="What is the late fee?"
+    ), {"output": {"success": True, "snapshot_id": "s",
+                   "snippets": [{"cite_key": "k", "text_span": "Up to USD 40.00."}]}})
+    assert variables["closeout_checkpoint_state"] == "OFFER_PENDING"
+    assert variables["closeout_originating_turn_id"] == "turn-1"
+
+    advance.after_model_callback(
+        Context(variables=variables),
+        SimpleNamespace(content=SimpleNamespace(parts=[])),
+    )
+    assert variables["closeout_checkpoint_state"] == "OFFERED"
+
+
+@pytest.mark.parametrize("response", [
+    {"output": {"success": True, "snippets": []}},
+    {"output": {"success": False, "error": "KNOWLEDGE_UNAVAILABLE"}},
+])
+def test_ces_empty_or_failed_knowledge_lookup_clears_checkpoint(response):
+    capture = _load("after_tool_callbacks/capture_proposal.py")
+    variables = {
+        "closeout_checkpoint_state": "OFFERED",
+        "closeout_originating_turn_id": "turn-1",
+        "closeout_originating_input_fingerprint": "opaque",
+    }
+    capture.after_tool_callback(
+        SimpleNamespace(name="banking_service_mcp_toolset.search_knowledge"),
+        {}, Context(invocation_id="turn-2", variables=variables), response,
+    )
+    assert variables["closeout_checkpoint_state"] == ""
+    assert variables["closeout_delegation_authorized"] is False
+
+
+def test_ces_fake_read_tools_match_banking_response_shape():
+    path = APP_DIR / "toolsets/banking_service_mcp_toolset/evaluation_fake_tools.py"
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    knowledge = module.fake_search_knowledge(None, {"query": "late fee"}, None)
+    assert knowledge["success"] is True
+    assert set(knowledge["snippets"][0]) == {
+        "cite_key", "doc_id", "section_id", "citation", "text_span",
+    }
+    history = module.fake_get_transaction_history(None, {}, None)
+    assert history["success"] is True
+    assert {"data", "total_available", "truncated"} <= set(history)
+    assert all({"transaction_id", "authorization_id", "money", "pending"} <= set(item)
+               for item in history["data"])
+    # Managed replays prefix MCP tool ids with the toolset display name.
+    prefixed = module.fake_tool_call(
+        {"id": "banking_service_mcp_toolset_search_knowledge"}, {}, None
+    )
+    assert prefixed == knowledge

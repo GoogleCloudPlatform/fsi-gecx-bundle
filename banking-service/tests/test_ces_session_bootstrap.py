@@ -19,9 +19,11 @@ import uuid
 import pytest
 
 from services.ces_session_bootstrap import (
+    MAX_CREDIT_ACCOUNT_CONTEXT_LENGTH,
     MAX_GUIDANCE_SUMMARY_LENGTH,
     CesSessionBootstrapError,
     build_ces_session_bootstrap,
+    format_credit_account_context,
 )
 
 
@@ -155,6 +157,56 @@ def test_ces_variables_are_declared_bounded_and_english_first(
     assert variables["language_code"] == "en"
     assert variables["runtime_language_code"] == "en-US"
     assert variables["language_selection_source"] == "default"
+    assert variables["credit_account_context"] == ""
+
+
+def _money(display_text: str) -> dict:
+    return {"money": {}, "locale": "en-US", "display_text": display_text}
+
+
+@patch("services.ces_session_bootstrap.FraudAlertService")
+@patch("services.ces_session_bootstrap.AccountsRepository")
+def test_ces_variables_carry_banking_credit_account_context(
+    mock_accounts_repository, mock_fraud_alert_service
+) -> None:
+    mock_accounts_repository.return_value.get_user_by_auth_provider_uid.return_value = (
+        SimpleNamespace(id=uuid.uuid4())
+    )
+    context = voice_context()
+    context["credit_account"] = {
+        "product_code": "NOVA_REWARDS",
+        "product_name": "Nova Rewards Card",
+        "credit_limit": _money("USD 10,000.00"),
+        "available_credit": _money("USD 9,650.00"),
+        "product_maximum_limit": _money("USD 15,000.00"),
+    }
+    mock_fraud_alert_service.return_value.get_active_voice_context.return_value = context
+
+    bootstrap = build_ces_session_bootstrap(
+        MagicMock(),
+        auth_provider_uid="firebase-user-1",
+        runtime_session_id="ces-runtime-1",
+        gecx_app_id="app-1",
+    )
+    variables = bootstrap.ces_variables(session_capability="opaque-capability")
+
+    assert variables["credit_account_context"] == (
+        "- Card product: Nova Rewards Card (NOVA_REWARDS).\n"
+        "- Starting credit limit: USD 10,000.00 (available credit: USD 9,650.00).\n"
+        "- Card product maximum credit limit: USD 15,000.00."
+    )
+
+
+def test_credit_account_context_is_bounded_and_skips_missing_facts() -> None:
+    assert format_credit_account_context(None) == ""
+    assert format_credit_account_context({}) == ""
+    assert format_credit_account_context(
+        {"product_code": "NOVA_SECURED", "credit_limit": {"display_text": " "}}
+    ) == "- Card product: NOVA_SECURED."
+    long_name = "x" * (MAX_CREDIT_ACCOUNT_CONTEXT_LENGTH * 2)
+    assert len(format_credit_account_context({"product_name": long_name})) == (
+        MAX_CREDIT_ACCOUNT_CONTEXT_LENGTH
+    )
 
 
 def test_build_bootstrap_rejects_missing_ces_configuration() -> None:
