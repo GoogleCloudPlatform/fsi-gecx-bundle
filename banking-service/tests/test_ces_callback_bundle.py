@@ -1302,3 +1302,71 @@ def test_ces_fraud_triage_proposal_money_facts_are_locale_selected():
     assert all("presentations" not in item for item in view["money_facts"])
     assert all(item["presentation"]["transaction"]["locale"] == "fr-CA"
                for item in view["money_facts"])
+
+
+def _record_info_only(variables, invocation_id="turn-2", decision="NO_ACTION",
+                      reason="INFORMATION_ONLY", success=True):
+    capture = _load("after_tool_callbacks/capture_proposal.py")
+    capture.after_tool_callback(
+        SimpleNamespace(name="banking_service_mcp_toolset.record_playbook_decision"),
+        {"decision": decision, "reason_code": reason, "discovery_id": "d"},
+        Context(invocation_id=invocation_id, variables=variables, user_text="Late fee?"),
+        {"output": {"success": success, "decision": decision}},
+    )
+
+
+def test_ces_information_only_decision_reopens_checkpoint_after_cleared_search():
+    """search_knowledge -> record_playbook_decision order must still close out."""
+    before = _load("before_tool_callbacks/enforce_closeout.py")
+    advance = _load("after_model_callbacks/advance_closeout_checkpoint.py")
+    variables = {}
+    _money_view("search_knowledge", {"output": {"success": True, "snippets": [{"text_span": "x"}]}},
+                variables)
+    # The audit tool's before-callback clears the checkpoint the search opened.
+    before.before_tool_callback(
+        SimpleNamespace(name="banking_service_mcp_toolset.record_playbook_decision"),
+        {}, Context(invocation_id="turn-1", variables=variables),
+    )
+    assert variables["closeout_checkpoint_state"] == ""
+    _record_info_only(variables, invocation_id="turn-1")
+    assert variables["closeout_checkpoint_state"] == "OFFER_PENDING"
+    advance.after_model_callback(Context(variables=variables),
+                                 SimpleNamespace(content=SimpleNamespace(parts=[])))
+    assert variables["closeout_checkpoint_state"] == "OFFERED"
+    handoff = before.before_tool_callback(
+        SimpleNamespace(name="transfer_to_agent"), {"agent_name": "Session Closeout Agent"},
+        Context(invocation_id="turn-2", variables=variables, user_text="No, that's all."),
+    )
+    assert handoff["status"] == "CLOSEOUT_HANDOFF_AUTHORIZED"
+
+
+@pytest.mark.parametrize("decision,reason,success", [
+    ("SELECT", "APPLICABLE", True),
+    ("CLARIFY", "AMBIGUOUS_INTENT", True),
+    ("NO_ACTION", "NO_MATCH", True),
+    ("NO_ACTION", "UNSUPPORTED_REQUEST", True),
+    ("NO_ACTION", "INFORMATION_ONLY", False),
+])
+def test_ces_other_decisions_never_open_closeout(decision, reason, success):
+    variables = {}
+    _record_info_only(variables, decision=decision, reason=reason, success=success)
+    assert variables.get("closeout_checkpoint_state", "") == ""
+
+
+@pytest.mark.parametrize("state", [
+    dict(_PENDING_PROPOSAL),
+    {"proposal_commit_attempted": True},
+    {"has_active_fraud_alert": True, "fraud_review_stage": "PARTIAL"},
+])
+def test_ces_information_only_decision_never_opens_closeout_during_workflow(state):
+    variables = dict(state)
+    _record_info_only(variables)
+    assert variables.get("closeout_checkpoint_state", "") == ""
+
+
+def test_ces_spanish_cents_guidance_names_the_wrong_form():
+    capture = _load("after_tool_callbacks/capture_proposal.py")
+    instruction = (AGENT_DIR / "instruction.txt").read_text()
+    for text in (capture._MONEY_SPEECH_INSTRUCTION, instruction):
+        assert "cuatro dólares con noventa y nueve centavos" in text
+        assert "never \"cuatro noventa y nueve dólares\"" in text.replace("'", '"')

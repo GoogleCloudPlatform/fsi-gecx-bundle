@@ -23,8 +23,10 @@ import json
 _MONEY_SPEECH_INSTRUCTION = (
     "Speak every amount the way a fluent banker would in the selected "
     "language, for example 'four dollars and ninety-nine cents' and 'one "
-    "thousand four hundred ninety-nine dollars'; in Spanish, 'cuatro dólares "
-    "con noventa y nueve centavos' and 'mil cuatrocientos noventa y nueve "
+    "thousand four hundred ninety-nine dollars'; in Spanish, say the "
+    "currency word right after the whole number and the cents with "
+    "'con … centavos': 'cuatro dólares con noventa y nueve centavos', never "
+    "'cuatro noventa y nueve dólares', and 'mil cuatrocientos noventa y nueve "
     "dólares'. For whole-dollar amounts never pronounce 'point zero zero', "
     "'zero cents', 'punto', the letters of a currency code, or 'dollar sign'. "
     "Keep every exact amount, currency, and merchant; never recalculate. "
@@ -125,6 +127,20 @@ def _customer_input_fingerprint(callback_context) -> str:
         digest.update(encoded)
         part_count += 1
     return digest.hexdigest() if part_count else ""
+
+
+def _informational_closeout_blocked(callback_context) -> bool:
+    """True while a proposal, commit, or unresolved fraud review is active."""
+    variables = callback_context.variables
+    return bool(
+        variables.get("proposal_id")
+        or variables.get("proposal_commit_attempted")
+        or (
+            (variables.get("has_active_fraud_alert")
+             or variables.get("active_fraud_alert_id"))
+            and str(variables.get("fraud_review_stage") or "") != "COMMITTED"
+        )
+    )
 
 
 def _mark_closeout_pending(callback_context) -> None:
@@ -248,22 +264,27 @@ def _capture_after_tool(tool, input, callback_context, tool_response):
         # action. It never touches proposal state, and it never opens closeout
         # while a proposal or an unresolved fraud alert workflow is active.
         snippets = payload.get("snippets")
-        variables = callback_context.variables
-        workflow_active = bool(
-            variables.get("proposal_id")
-            or variables.get("proposal_commit_attempted")
-            or (
-                (variables.get("has_active_fraud_alert")
-                 or variables.get("active_fraud_alert_id"))
-                and str(variables.get("fraud_review_stage") or "") != "COMMITTED"
-            )
-        )
-        if workflow_active:
+        if _informational_closeout_blocked(callback_context):
             return None
         if payload.get("success") is True and isinstance(snippets, list) and snippets:
             _mark_closeout_pending(callback_context)
         else:
             _clear_closeout_checkpoint(callback_context)
+        return None
+
+    if tool_name.endswith("record_playbook_decision"):
+        # A recorded NO_ACTION / INFORMATION_ONLY decision means this turn is
+        # an informational request. It reopens the checkpoint for this turn
+        # so an answer given from earlier snippets or account context can be
+        # followed by closeout, regardless of the order the audit tool ran in.
+        args = input if isinstance(input, dict) else {}
+        if (
+            payload.get("success") is True
+            and str(args.get("decision") or "").upper() == "NO_ACTION"
+            and str(args.get("reason_code") or "").upper() == "INFORMATION_ONLY"
+            and not _informational_closeout_blocked(callback_context)
+        ):
+            _mark_closeout_pending(callback_context)
         return None
 
     if tool_name.endswith("get_open_fraud_alert"):
