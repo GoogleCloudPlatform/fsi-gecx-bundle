@@ -498,6 +498,17 @@ def fake_tool_call(tool, input, callback_context):
             "success": True,
             "data": [
                 {
+                    "id": "eval-auth-history-1",
+                    "transaction_id": None,
+                    "authorization_id": "eval-auth-history-1",
+                    "description": "STREAMING SERVICE",
+                    "money": {"amount_minor": 1599, "currency_code": "USD"},
+                    "billing_money": {"amount_minor": 1599, "currency_code": "USD"},
+                    "pending": True,
+                    "posted_at": "2026-11-20T12:00:00+00:00",
+                    "timestamp": "2026-11-20T12:00:00+00:00",
+                },
+                {
                     "id": "eval-txn-late-fee-1",
                     "transaction_id": "eval-txn-late-fee-1",
                     "authorization_id": None,
@@ -520,7 +531,7 @@ def fake_tool_call(tool, input, callback_context):
                     "timestamp": "2026-10-30T18:20:00+00:00",
                 },
             ],
-            "total_available": 2,
+            "total_available": 3,
             "truncated": False,
         }
     elif tool_id == "search_knowledge":

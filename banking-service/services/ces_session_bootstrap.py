@@ -38,7 +38,9 @@ MAX_CREDIT_ACCOUNT_FIELD_LENGTH = 80
 
 def _single_line(value: object) -> str:
     """Collapse whitespace so a catalog value cannot forge extra prompt lines."""
-    return " ".join(str(value or "").split())[:MAX_CREDIT_ACCOUNT_FIELD_LENGTH]
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.split())[:MAX_CREDIT_ACCOUNT_FIELD_LENGTH]
 
 
 def _display_money(field: object) -> str | None:

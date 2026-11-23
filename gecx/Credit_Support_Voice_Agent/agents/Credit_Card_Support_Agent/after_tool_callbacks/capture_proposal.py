@@ -141,11 +141,23 @@ def after_tool_callback(tool, input, callback_context, tool_response):
         return None
 
     if tool_name.endswith("search_knowledge"):
-        # A grounded answer completes an informational request, so it opens
-        # the same final-assistance checkpoint as a direct servicing action.
-        # It never touches proposal state; closeout still refuses while a
-        # proposal is pending.
+        # A grounded answer completes a standalone informational request, so
+        # it opens the same final-assistance checkpoint as a direct servicing
+        # action. It never touches proposal state, and it never opens closeout
+        # while a proposal or an unresolved fraud alert workflow is active.
         snippets = payload.get("snippets")
+        variables = callback_context.variables
+        workflow_active = bool(
+            variables.get("proposal_id")
+            or variables.get("proposal_commit_attempted")
+            or (
+                (variables.get("has_active_fraud_alert")
+                 or variables.get("active_fraud_alert_id"))
+                and str(variables.get("fraud_review_stage") or "") != "COMMITTED"
+            )
+        )
+        if workflow_active:
+            return None
         if payload.get("success") is True and isinstance(snippets, list) and snippets:
             _mark_closeout_pending(callback_context)
         else:

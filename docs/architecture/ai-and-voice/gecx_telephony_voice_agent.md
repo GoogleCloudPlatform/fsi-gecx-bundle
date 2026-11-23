@@ -94,7 +94,7 @@ The model can attempt a blocked tool call, but the callback returns `PROTECTED_C
 
 ### Read-only tools and informational answers
 
-The agent shares the ADK runtime's read surface: `get_transaction_history` (customer-reported activity and fee lookup) and `search_knowledge` (curated card product and policy snippets). Both are unordered reads. Callbacks never let them create, present, confirm, or clear a proposal. A successful `search_knowledge` call with at least one snippet opens the same final-assistance closeout checkpoint as `reverse_overdraft_fee`; an empty or failed lookup clears it. Closeout still refuses while a proposal is pending.
+The agent shares the ADK runtime's read surface: `get_transaction_history` (customer-reported activity and fee lookup) and `search_knowledge` (curated card product and policy snippets). Both are unordered reads. Callbacks never let them create, present, confirm, or clear a proposal. A successful `search_knowledge` call with at least one snippet opens the same final-assistance closeout checkpoint as `reverse_overdraft_fee`, but only for a standalone informational request: it never opens closeout while a proposal is pending or a commit is in flight, or while an active fraud alert has not reached `COMMITTED`. An empty or failed lookup clears the checkpoint. Answers given only from `credit_account_context` or `get_transaction_history` do not open closeout; those sessions end by inactivity timeout or after a later completed request.
 
 Banking-authored card product, starting limit, available credit, and product maximum reach the prompt through the bounded `credit_account_context` session variable, built from the same voice context as the ADK runtime.
 

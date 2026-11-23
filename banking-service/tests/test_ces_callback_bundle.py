@@ -1022,6 +1022,7 @@ def test_ces_read_tools_never_alter_pending_proposal_evidence(tool_name):
     for key, value in _PENDING_PROPOSAL.items():
         assert variables[key] == value
     assert not variables.get("proposal_confirmation_turn_id")
+    assert variables.get("closeout_checkpoint_state", "") not in {"OFFER_PENDING", "OFFERED"}
 
     # A grounded answer during a pending proposal must never reach OFFERED.
     advance = _load("after_model_callbacks/advance_closeout_checkpoint.py")
@@ -1100,18 +1101,62 @@ def test_ces_fake_read_tools_match_banking_response_shape():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
 
+    from services.credit_knowledge_search import KnowledgeSnippet
+
     knowledge = module.fake_search_knowledge(None, {"query": "late fee"}, None)
     assert knowledge["success"] is True
-    assert set(knowledge["snippets"][0]) == {
-        "cite_key", "doc_id", "section_id", "citation", "text_span",
-    }
+    canonical = KnowledgeSnippet(
+        cite_key="c", snapshot_id="s", doc_id="d", section_id="x",
+        citation="t", text_span="y",
+    ).as_tool_result()
+    assert set(knowledge["snippets"][0]) == set(canonical)
     history = module.fake_get_transaction_history(None, {}, None)
     assert history["success"] is True
     assert {"data", "total_available", "truncated"} <= set(history)
     assert all({"transaction_id", "authorization_id", "money", "pending"} <= set(item)
                for item in history["data"])
+    pending = [item for item in history["data"] if item["pending"]]
+    assert pending and all(
+        item["authorization_id"] and item["transaction_id"] is None for item in pending
+    )
     # Managed replays prefix MCP tool ids with the toolset display name.
     prefixed = module.fake_tool_call(
         {"id": "banking_service_mcp_toolset_search_knowledge"}, {}, None
     )
     assert prefixed == knowledge
+    assert module.fake_tool_call(
+        {"id": "banking_service_mcp_toolset_get_transaction_history"}, {}, None
+    ) == history
+
+
+@pytest.mark.parametrize("alert_state", [
+    {"has_active_fraud_alert": True, "fraud_review_stage": ""},
+    {"active_fraud_alert_id": "alert-1", "fraud_review_stage": "PARTIAL"},
+    {"has_active_fraud_alert": True, "fraud_review_stage": "DECLINED"},
+])
+def test_ces_knowledge_answer_during_open_fraud_review_never_opens_closeout(alert_state):
+    capture = _load("after_tool_callbacks/capture_proposal.py")
+    advance = _load("after_model_callbacks/advance_closeout_checkpoint.py")
+    variables = dict(alert_state)
+    capture.after_tool_callback(
+        SimpleNamespace(name="banking_service_mcp_toolset.search_knowledge"),
+        {"query": "replacement card fee"},
+        Context(invocation_id="turn-2", variables=variables, user_text="Is there a fee?"),
+        {"output": {"success": True, "snippets": [{"cite_key": "k", "text_span": "No fee."}]}},
+    )
+    advance.after_model_callback(
+        Context(variables=variables),
+        SimpleNamespace(content=SimpleNamespace(parts=[])),
+    )
+    assert variables.get("closeout_checkpoint_state", "") not in {"OFFER_PENDING", "OFFERED"}
+
+
+def test_ces_knowledge_answer_after_committed_fraud_review_can_open_closeout():
+    capture = _load("after_tool_callbacks/capture_proposal.py")
+    variables = {"has_active_fraud_alert": True, "fraud_review_stage": "COMMITTED"}
+    capture.after_tool_callback(
+        SimpleNamespace(name="banking_service_mcp_toolset.search_knowledge"),
+        {}, Context(invocation_id="turn-5", variables=variables),
+        {"output": {"success": True, "snippets": [{"cite_key": "k", "text_span": "x"}]}},
+    )
+    assert variables["closeout_checkpoint_state"] == "OFFER_PENDING"
