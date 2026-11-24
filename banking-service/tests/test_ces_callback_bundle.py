@@ -1333,6 +1333,11 @@ def test_ces_information_only_decision_reopens_checkpoint_after_cleared_search()
     advance.after_model_callback(Context(variables=variables),
                                  SimpleNamespace(content=SimpleNamespace(parts=[])))
     assert variables["closeout_checkpoint_state"] == "OFFERED"
+    same_turn = before.before_tool_callback(
+        SimpleNamespace(name="transfer_to_agent"), {"agent_name": "Session Closeout Agent"},
+        Context(invocation_id="turn-1", variables=variables, user_text="Late fee?"),
+    )
+    assert same_turn["error"] == "CLOSEOUT_HANDOFF_NOT_READY"
     handoff = before.before_tool_callback(
         SimpleNamespace(name="transfer_to_agent"), {"agent_name": "Session Closeout Agent"},
         Context(invocation_id="turn-2", variables=variables, user_text="No, that's all."),
@@ -1345,6 +1350,7 @@ def test_ces_information_only_decision_reopens_checkpoint_after_cleared_search()
     ("CLARIFY", "AMBIGUOUS_INTENT", True),
     ("NO_ACTION", "NO_MATCH", True),
     ("NO_ACTION", "UNSUPPORTED_REQUEST", True),
+    ("NO_ACTION", "ALREADY_SATISFIED", True),
     ("NO_ACTION", "INFORMATION_ONLY", False),
 ])
 def test_ces_other_decisions_never_open_closeout(decision, reason, success):
@@ -1370,3 +1376,53 @@ def test_ces_spanish_cents_guidance_names_the_wrong_form():
     for text in (capture._MONEY_SPEECH_INSTRUCTION, instruction):
         assert "cuatro dólares con noventa y nueve centavos" in text
         assert "never \"cuatro noventa y nueve dólares\"" in text.replace("'", '"')
+
+
+@pytest.mark.parametrize("search_response", [
+    {"output": {"success": True, "snippets": []}},
+    {"output": {"success": False, "error": "KNOWLEDGE_UNAVAILABLE"}},
+])
+@pytest.mark.parametrize("search_first", [True, False])
+def test_ces_empty_or_failed_lookup_suppresses_information_only_closeout(
+    search_response, search_first
+):
+    variables = {}
+
+    def search():
+        _money_view("search_knowledge", search_response, variables)
+
+    def record():
+        _record_info_only(variables, invocation_id="turn-1")
+
+    for step in ((search, record) if search_first else (record, search)):
+        step()
+    assert variables.get("closeout_checkpoint_state", "") == ""
+
+
+@pytest.mark.parametrize("tool_name", ["prepare_action_proposal", "reverse_overdraft_fee"])
+def test_ces_failed_tool_in_turn_suppresses_information_only_closeout(tool_name):
+    variables = {}
+    capture = _load("after_tool_callbacks/capture_proposal.py")
+    capture.after_tool_callback(
+        SimpleNamespace(name=f"banking_service_mcp_toolset.{tool_name}"), {},
+        Context(invocation_id="turn-1", variables=variables),
+        {"output": {"success": False, "error": "REJECTED"}},
+    )
+    _record_info_only(variables, invocation_id="turn-1")
+    assert variables.get("closeout_checkpoint_state", "") == ""
+
+
+def test_ces_suppression_does_not_carry_into_a_later_turn():
+    variables = {}
+    _money_view("search_knowledge", {"output": {"success": True, "snippets": []}}, variables)
+    _record_info_only(variables, invocation_id="turn-2")
+    assert variables["closeout_checkpoint_state"] == "OFFER_PENDING"
+
+
+def test_ces_fake_record_playbook_decision_echoes_decision():
+    path = APP_DIR / "toolsets/banking_service_mcp_toolset/evaluation_fake_tools.py"
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    fakes = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fakes)
+    assert fakes.fake_tool_call({"id": "record_playbook_decision"},
+                                {"decision": "no_action"}, None)["decision"] == "NO_ACTION"

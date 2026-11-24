@@ -202,6 +202,10 @@ variableDeclarations:
   description: Whether the closeout child accepted the trusted checkpoint for this handoff.
   schema:
     type: BOOLEAN
+- name: closeout_suppressed_turn_id
+  description: Callback-owned turn in which an empty or failed tool result suppressed informational closeout.
+  schema:
+    type: STRING
 - name: active_fraud_alert_id
   description: Banking-owned active fraud alert captured from the read tool.
   schema:

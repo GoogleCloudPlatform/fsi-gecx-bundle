@@ -143,6 +143,21 @@ def _informational_closeout_blocked(callback_context) -> bool:
     )
 
 
+def _suppress_informational_closeout(callback_context) -> None:
+    """Mark this turn as ineligible for informational closeout."""
+    invocation_id = str(callback_context.invocation_id or "")
+    if invocation_id:
+        callback_context.variables["closeout_suppressed_turn_id"] = invocation_id
+
+
+def _informational_closeout_suppressed(callback_context) -> bool:
+    invocation_id = str(callback_context.invocation_id or "")
+    return bool(invocation_id) and (
+        str(callback_context.variables.get("closeout_suppressed_turn_id") or "")
+        == invocation_id
+    )
+
+
 def _mark_closeout_pending(callback_context) -> None:
     """Open callback-owned closeout state after a successful banking action."""
     invocation_id = str(callback_context.invocation_id or "")
@@ -237,6 +252,11 @@ def _capture_after_tool(tool, input, callback_context, tool_response):
     tool_name = str(tool.name or "")
     payload = _payload(tool_response)
 
+    if payload.get("success") is False:
+        # "Never delegate after a failed tool call": a failure anywhere in this
+        # turn keeps an informational decision from opening closeout.
+        _suppress_informational_closeout(callback_context)
+
     if tool_name.endswith("transfer_to_agent"):
         # Closeout authorization is owned by enforce_closeout's before-tool
         # callback. Do not recompute or consume it after either phase of the
@@ -264,9 +284,16 @@ def _capture_after_tool(tool, input, callback_context, tool_response):
         # action. It never touches proposal state, and it never opens closeout
         # while a proposal or an unresolved fraud alert workflow is active.
         snippets = payload.get("snippets")
+        grounded = (
+            payload.get("success") is True and isinstance(snippets, list) and snippets
+        )
+        if not grounded:
+            # An empty or failed lookup suppresses informational closeout for
+            # the rest of this turn, whatever order the audit tool runs in.
+            _suppress_informational_closeout(callback_context)
         if _informational_closeout_blocked(callback_context):
             return None
-        if payload.get("success") is True and isinstance(snippets, list) and snippets:
+        if grounded:
             _mark_closeout_pending(callback_context)
         else:
             _clear_closeout_checkpoint(callback_context)
@@ -276,15 +303,20 @@ def _capture_after_tool(tool, input, callback_context, tool_response):
         # A recorded NO_ACTION / INFORMATION_ONLY decision means this turn is
         # an informational request. It reopens the checkpoint for this turn
         # so an answer given from earlier snippets or account context can be
-        # followed by closeout, regardless of the order the audit tool ran in.
+        # followed by closeout, regardless of the order the audit tool ran in,
+        # unless an empty or failed tool result in this turn suppressed it.
         args = input if isinstance(input, dict) else {}
+        if _informational_closeout_blocked(callback_context):
+            return None
         if (
             payload.get("success") is True
             and str(args.get("decision") or "").upper() == "NO_ACTION"
             and str(args.get("reason_code") or "").upper() == "INFORMATION_ONLY"
-            and not _informational_closeout_blocked(callback_context)
+            and not _informational_closeout_suppressed(callback_context)
         ):
             _mark_closeout_pending(callback_context)
+        else:
+            _clear_closeout_checkpoint(callback_context)
         return None
 
     if tool_name.endswith("get_open_fraud_alert"):

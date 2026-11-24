@@ -474,7 +474,9 @@ def fake_tool_call(tool, input, callback_context):
                            "digest": "eval-limit-definition", "eligibility": "NOT_CHECKED"}],
         }
     elif tool_id == "record_playbook_decision":
-        output = {"success": True, "decision": "SELECT", "authorizes_execution": False}
+        output = {"success": True,
+                  "decision": str((input or {}).get("decision") or "SELECT").strip().upper(),
+                  "authorizes_execution": False}
     elif tool_id == "prepare_action_proposal":
         output = {
             "success": True, "status": "PROPOSED", "action_type": "CREDIT_LIMIT_INCREASE",
