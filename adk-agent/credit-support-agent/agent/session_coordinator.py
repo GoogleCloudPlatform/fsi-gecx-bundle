@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 import logging
 import random
@@ -68,6 +69,73 @@ def should_abandon_escalation(
     return bool(
         active_escalation_id and terminal_outcome != TerminalOutcome.HANDOFF
     )
+
+
+ABANDON_ESCALATION_TIMEOUT = httpx.Timeout(5.0, connect=3.0)
+ABANDON_ESCALATION_ATTEMPTS = 2
+ABANDON_ESCALATION_RETRY_DELAY_SECONDS = 0.5
+
+
+async def abandon_escalation(
+    *,
+    banking_service_url: str,
+    escalation_id: str,
+    headers: dict[str, str],
+    log_context: str,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> bool:
+    """Mark an escalation ABANDONED, retrying transient failures.
+
+    The banking-service endpoint unconditionally sets status=ABANDONED, so a
+    retry after a lost response is idempotent. A 404 means there is nothing
+    left to abandon. Returns True when the escalation no longer needs cleanup.
+    """
+    url = (
+        f"{banking_service_url.rstrip('/')}/support/escalations/"
+        f"{escalation_id}/abandon"
+    )
+    async with httpx.AsyncClient(
+        timeout=ABANDON_ESCALATION_TIMEOUT, transport=transport
+    ) as client:
+        for attempt in range(1, ABANDON_ESCALATION_ATTEMPTS + 1):
+            final = attempt == ABANDON_ESCALATION_ATTEMPTS
+            try:
+                resp = await client.post(url, headers=headers)
+            except httpx.TransportError as ex:
+                if final:
+                    logger.error(
+                        "Failed to call abandon escalation API %s attempt=%d error_type=%s",
+                        log_context, attempt, type(ex).__name__, exc_info=True,
+                    )
+                    return False
+                logger.warning(
+                    "Abandon escalation API attempt failed; retrying %s attempt=%d error_type=%s",
+                    log_context, attempt, type(ex).__name__,
+                )
+            else:
+                if resp.status_code == 200:
+                    logger.info(
+                        "Active escalation marked as ABANDONED via API %s attempt=%d",
+                        log_context, attempt,
+                    )
+                    return True
+                if resp.status_code == 404:
+                    logger.info(
+                        "Escalation already gone; nothing to abandon %s", log_context
+                    )
+                    return True
+                if final or resp.status_code < 500:
+                    logger.error(
+                        "Failed to mark escalation as ABANDONED via API %s attempt=%d status=%s",
+                        log_context, attempt, resp.status_code,
+                    )
+                    return False
+                logger.warning(
+                    "Abandon escalation API returned server error; retrying %s attempt=%d status=%s",
+                    log_context, attempt, resp.status_code,
+                )
+            await asyncio.sleep(ABANDON_ESCALATION_RETRY_DELAY_SECONDS)
+    return False
 
 
 def default_session_bootstrap() -> VoiceSessionBootstrap:
