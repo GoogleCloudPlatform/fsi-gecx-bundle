@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[3]
 MCP_RUNTIME_VERSION = "1.30.0"
 CONTAINER_SECURITY_FLOORS = (
     "authlib>=1.9.4,<2.0.0",
-    "filelock>=4.2.8,<5.0.0",
+    "filelock>=4.3.0,<5.0.0",
 )
 
 
