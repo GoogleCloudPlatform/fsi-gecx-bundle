@@ -50,6 +50,7 @@ from agent.guidance_snapshot import guidance_observability_payload
 from agent.media_bridge import BufferedAudioPlayout, SileroVADTracker, discard_audio_queue
 from agent.log_safety import configure_runtime_logging, stable_log_reference
 from agent.session_coordinator import (
+    abandon_escalation,
     default_session_bootstrap,
     load_session_bootstrap,
     should_abandon_escalation,
@@ -1403,25 +1404,19 @@ async def run_voice_agent_session(room_name: str, customer_id: str, session_id: 
         # If the room disconnected before the supervisor took over, mark the escalation as ABANDONED
         if should_abandon_escalation(active_escalation_id, terminal_outcome):
             try:
-                import httpx
-                headers = agent_module.get_auth_headers()
-                async with httpx.AsyncClient(timeout=10.0) as client:
-                    abandon_url = f"{agent_module.BANKING_SERVICE_URL}/support/escalations/{active_escalation_id}/abandon"
-                    resp = await client.post(abandon_url, headers=headers)
-                    if resp.status_code == 200:
-                        logger.info(
-                            "Active escalation marked as ABANDONED via API %s",
-                            session_log_context(
-                                room_name,
-                                customer_id,
-                                session_id,
-                                mode,
-                                active_escalation_id=active_escalation_id,
-                            ),
-                        )
-                        active_escalation_id = None
-                    else:
-                        logger.error("Failed to mark escalation as ABANDONED via API %s status=%s", session_log_context(room_name, customer_id, session_id, mode, active_escalation_id=active_escalation_id), resp.status_code)
+                if await abandon_escalation(
+                    banking_service_url=agent_module.BANKING_SERVICE_URL,
+                    escalation_id=active_escalation_id,
+                    headers=agent_module.get_auth_headers(),
+                    log_context=session_log_context(
+                        room_name,
+                        customer_id,
+                        session_id,
+                        mode,
+                        active_escalation_id=active_escalation_id,
+                    ),
+                ):
+                    active_escalation_id = None
             except Exception as ex:
                 logger.error("Failed to call abandon escalation API %s error=%s", session_log_context(room_name, customer_id, session_id, mode, active_escalation_id=active_escalation_id), ex, exc_info=True)
 
