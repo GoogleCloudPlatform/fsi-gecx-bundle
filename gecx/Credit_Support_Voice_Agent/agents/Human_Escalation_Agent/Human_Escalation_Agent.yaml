@@ -1,0 +1,25 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: e7d23a41-0f72-4d7a-8b89-9e85324d0811
+displayName: Human Escalation Agent
+description: Transfers the consultation to a human fraud specialist and invokes end_session with session_escalated.
+modelSettings:
+  model: gemini-3.1-flash-live
+instruction: agents/Human_Escalation_Agent/instruction.txt
+tools:
+- end_session
+afterModelCallbacks:
+- pythonCode: agents/Human_Escalation_Agent/after_model_callbacks/ensure_escalation_end_session.py
+  description: Ensure spoken transfer notice and end_session with session_escalated.

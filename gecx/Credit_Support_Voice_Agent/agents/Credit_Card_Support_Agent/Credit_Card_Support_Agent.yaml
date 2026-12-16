@@ -20,6 +20,7 @@ modelSettings:
 instruction: agents/Credit_Card_Support_Agent/instruction.txt
 childAgents:
 - Session Closeout Agent
+- Human Escalation Agent
 transferRules:
 - childAgent: Session Closeout Agent
   direction: CHILD_TO_PARENT

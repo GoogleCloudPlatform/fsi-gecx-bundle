@@ -20,9 +20,11 @@ from sqlalchemy.orm import Session
 from livekit import api as lk_api
 
 from models.authentication import ValidatedToken
+from models.ces_escalation import GecxHandoffRoomGrant
 from models.support import Escalation
 from repositories.accounts import AccountsRepository
 from repositories.support import SupportRepository
+from utils.ces_escalation_parser import build_gecx_handoff_room_name
 from utils.log_safety import stable_log_reference
 
 logger = logging.getLogger(__name__)
@@ -234,3 +236,49 @@ class SupportService:
                 "Failed to abandon escalation error_type=%s", type(exc).__name__
             )
             raise HTTPException(status_code=500, detail="Database write error.")
+
+    def create_gecx_handoff(
+        self,
+        customer_id: str,
+        session_id: str,
+        reason: str,
+        transcript: list[dict[str, str]],
+    ) -> GecxHandoffRoomGrant:
+        """Persist a PENDING escalation and mint a customer-only LiveKit room token."""
+        room_name: str = build_gecx_handoff_room_name(session_id)
+        escalation: Escalation = Escalation(
+            room_name=room_name,
+            customer_id=customer_id,
+            reason=reason or "Customer requested specialist handoff",
+            status="PENDING",
+            transcript=transcript,
+        )
+        try:
+            self.repo.save(escalation)
+            self.db.commit()
+        except Exception as exc:
+            self.db.rollback()
+            logger.error(
+                "Failed to persist GECX handoff escalation error_type=%s",
+                type(exc).__name__,
+            )
+            raise
+
+        token: lk_api.AccessToken = lk_api.AccessToken(
+            LIVEKIT_API_KEY, LIVEKIT_API_SECRET
+        )
+        token.with_identity(f"user-{customer_id}")
+        token.with_grants(
+            lk_api.VideoGrants(
+                room_join=True,
+                room=room_name,
+                can_publish=True,
+                can_subscribe=True,
+                can_publish_data=True,
+            )
+        )
+        return GecxHandoffRoomGrant(
+            escalation_id=str(escalation.id),
+            room_name=room_name,
+            livekit_token=token.to_jwt(),
+        )

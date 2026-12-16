@@ -25,9 +25,11 @@ from fastapi import WebSocket, WebSocketDisconnect
 from utils.gcp import get_project_id
 from utils.log_safety import stable_log_reference
 from services.ces_session_bootstrap import build_ces_session_bootstrap
+from services.voice_bidi_handoff import empty_end_session_signal, resolve_terminal_voice_event
 from services.voice_diagnostics import ces_diagnostics
 from services.voice_language import ces_language_event
 from services.ces_session_capability import mint_ces_session_capability
+from utils.ces_escalation_parser import append_act1_transcript_turn, parse_ces_end_session_frame
 import google.auth
 import google.auth.transport.requests
 
@@ -405,7 +407,9 @@ class VoiceBidiSession:
                 agent_transcript = ""
                 agent_transcript_id = None
                 agent_transcript_sequence = 0
-                end_session_reason = ""
+                act1_transcript: list[dict[str, str]] = []
+                agent_turn_committed = True
+                end_signal = empty_end_session_signal()
                 session_end_forwarded = False
                 provider_messages = gecx_ws.__aiter__()
                 try:
@@ -465,6 +469,8 @@ class VoiceBidiSession:
                                 # exact boundary whitespace while publishing a
                                 # cumulative value for one evolving UI entry.
                                 agent_transcript += text
+                                append_act1_transcript_turn(act1_transcript, "agent", agent_transcript, not agent_turn_committed)
+                                agent_turn_committed = False
                                 await self.gecx_to_client_queue.put(
                                     {
                                         "type": "TRANSCRIPT",
@@ -486,6 +492,7 @@ class VoiceBidiSession:
                                 transport_stats["completed_turns"] += 1
                                 agent_transcript = ""
                                 agent_transcript_id = None
+                                agent_turn_committed = True
                         else:
                             turn_completed = False
 
@@ -524,6 +531,7 @@ class VoiceBidiSession:
                                     transport_stats[
                                         "pending_speech_started_at"
                                     ] = None
+                                append_act1_transcript_turn(act1_transcript, "user", user_transcript, True)
                                 await self.gecx_to_client_queue.put(
                                     {
                                         "type": "TRANSCRIPT",
@@ -542,48 +550,22 @@ class VoiceBidiSession:
                             transport_stats["interruption_signals"] += 1
                             agent_transcript = ""
                             agent_transcript_id = None
+                            agent_turn_committed = True
                             logger.info(
                                 f"Barge-in interruption signal received from GECX: {interruption_signal}"
                             )
                             await self.gecx_to_client_queue.put({"type": "INTERRUPT"})
 
-                        end_session = response.get("endSession")
-                        if end_session is None:
-                            end_session = response.get("end_session")
-                        if end_session is None and isinstance(session_output, dict):
-                            end_session = session_output.get("endSession")
-                            if end_session is None:
-                                end_session = session_output.get("end_session")
-                        if end_session is not None:
-                            metadata = (
-                                end_session.get("metadata", {})
-                                if isinstance(end_session, dict)
-                                else {}
-                            )
-                            end_session_reason = str(
-                                metadata.get("reason")
-                                or (
-                                    end_session.get("reason")
-                                    if isinstance(end_session, dict)
-                                    else ""
-                                )
-                                or ""
-                            )
+                        frame_end = parse_ces_end_session_frame(response, session_output if isinstance(session_output, dict) else {})
+                        if frame_end.has_end_session:
+                            end_signal = frame_end
                             transport_stats["provider_end_signal"] = "end_session"
                             provider_end_received.set()
-                            logger.info(
-                                "CES end-session signal received reason=%s; "
-                                "draining remaining provider output.",
-                                end_session_reason or "unspecified",
-                            )
+                            logger.info("CES end-session signal received reason=%s escalated=%s; draining output.", end_signal.reason or "unspecified", end_signal.session_escalated)
 
                         if provider_end_received.is_set() and turn_completed:
-                            await self.gecx_to_client_queue.put(
-                                {
-                                    "type": "SESSION_END",
-                                    "reason": "CES_END_SESSION",
-                                }
-                            )
+                            terminal_event = await resolve_terminal_voice_event(end_signal, self.customer_id, self.session_id, app_id, list(act1_transcript))
+                            await self.gecx_to_client_queue.put(terminal_event)
                             session_end_forwarded = True
                             break
                         if "goAway" in response or "go_away" in response:
@@ -596,61 +578,50 @@ class VoiceBidiSession:
                 except Exception as ex:
                     logger.error(f"Error in read_from_gecx: {ex}")
                 finally:
-                    if provider_end_received.is_set() and not session_end_forwarded:
-                        # Some transports close immediately after their terminal
-                        # output instead of emitting a separate turn-complete
-                        # frame. The async iterator has still drained every
-                        # response available before this fallback is published.
-                        await self.gecx_to_client_queue.put(
-                            {"type": "SESSION_END", "reason": "CES_END_SESSION"}
+                    try:
+                        if provider_end_received.is_set() and not session_end_forwarded:
+                            terminal_event = await resolve_terminal_voice_event(end_signal, self.customer_id, self.session_id, app_id, list(act1_transcript))
+                            await self.gecx_to_client_queue.put(terminal_event)
+                        finished_at = time.monotonic()
+                        first_input_at = transport_stats["first_browser_input_at"]
+                        last_input_at = transport_stats["last_browser_input_at"]
+                        logger.info(
+                            "CES audio transport summary input_frames=%d input_bytes=%d "
+                            "browser_input_frames=%d browser_input_bytes=%d "
+                            "input_speech_like_frames=%d input_speech_bursts=%d "
+                            "input_peak=%d "
+                            "first_browser_input_delay_ms=%s "
+                            "last_browser_input_gap_ms=%s "
+                            "output_frames=%d output_bytes=%d input_rate_hz=%d "
+                            "output_rate_hz=%d output_gap_over_250ms=%d "
+                            "max_output_gap_ms=%d recognition_results=%d "
+                            "recognition_lag_over_5s=%d max_recognition_lag_ms=%d "
+                            "interruption_signals=%d completed_turns=%d "
+                            "provider_end_signal=%s",
+                            transport_stats["input_frames"],
+                            transport_stats["input_bytes"],
+                            transport_stats["browser_input_frames"],
+                            transport_stats["browser_input_bytes"],
+                            transport_stats["input_speech_like_frames"],
+                            transport_stats["input_speech_bursts"],
+                            transport_stats["input_peak"],
+                            round((first_input_at - transport_started_at) * 1000) if first_input_at is not None else "none",
+                            round((finished_at - last_input_at) * 1000) if last_input_at is not None else "none",
+                            transport_stats["output_frames"],
+                            transport_stats["output_bytes"],
+                            input_sample_rate_hz,
+                            output_sample_rate_hz,
+                            transport_stats["output_gap_over_250ms"],
+                            transport_stats["max_output_gap_ms"],
+                            transport_stats["recognition_results"],
+                            transport_stats["recognition_lag_over_5s"],
+                            transport_stats["max_recognition_lag_ms"],
+                            transport_stats["interruption_signals"],
+                            transport_stats["completed_turns"],
+                            transport_stats["provider_end_signal"],
                         )
-                    finished_at = time.monotonic()
-                    first_input_at = transport_stats["first_browser_input_at"]
-                    last_input_at = transport_stats["last_browser_input_at"]
-                    logger.info(
-                        "CES audio transport summary input_frames=%d input_bytes=%d "
-                        "browser_input_frames=%d browser_input_bytes=%d "
-                        "input_speech_like_frames=%d input_speech_bursts=%d "
-                        "input_peak=%d "
-                        "first_browser_input_delay_ms=%s "
-                        "last_browser_input_gap_ms=%s "
-                        "output_frames=%d output_bytes=%d input_rate_hz=%d "
-                        "output_rate_hz=%d output_gap_over_250ms=%d "
-                        "max_output_gap_ms=%d recognition_results=%d "
-                        "recognition_lag_over_5s=%d max_recognition_lag_ms=%d "
-                        "interruption_signals=%d completed_turns=%d "
-                        "provider_end_signal=%s",
-                        transport_stats["input_frames"],
-                        transport_stats["input_bytes"],
-                        transport_stats["browser_input_frames"],
-                        transport_stats["browser_input_bytes"],
-                        transport_stats["input_speech_like_frames"],
-                        transport_stats["input_speech_bursts"],
-                        transport_stats["input_peak"],
-                        (
-                            round((first_input_at - transport_started_at) * 1000)
-                            if first_input_at is not None
-                            else "none"
-                        ),
-                        (
-                            round((finished_at - last_input_at) * 1000)
-                            if last_input_at is not None
-                            else "none"
-                        ),
-                        transport_stats["output_frames"],
-                        transport_stats["output_bytes"],
-                        input_sample_rate_hz,
-                        output_sample_rate_hz,
-                        transport_stats["output_gap_over_250ms"],
-                        transport_stats["max_output_gap_ms"],
-                        transport_stats["recognition_results"],
-                        transport_stats["recognition_lag_over_5s"],
-                        transport_stats["max_recognition_lag_ms"],
-                        transport_stats["interruption_signals"],
-                        transport_stats["completed_turns"],
-                        transport_stats["provider_end_signal"],
-                    )
-                    await self.gecx_to_client_queue.put(None)
+                    finally:
+                        await self.gecx_to_client_queue.put(None)
 
             # Task D: Forward payloads back to client browser WebSocket
             async def send_to_client():

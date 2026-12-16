@@ -1,0 +1,152 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tier 1 unit tests for CES end_session escalation parsing and LiveKit handoff payload building."""
+
+from __future__ import annotations
+
+import pytest
+
+from models.ces_escalation import CesEndSessionSignal, GecxHandoffRoomGrant
+from utils.ces_escalation_parser import (
+    append_act1_transcript_turn,
+    build_gecx_handoff_room_name,
+    build_voice_terminal_event,
+    parse_ces_end_session_frame,
+)
+
+
+# Covers: Stage2-Bidi-ParseEscalation
+def test_parse_ces_end_session_frame_detects_camel_and_snake_case_escalation() -> None:
+    camel = parse_ces_end_session_frame(
+        {
+            "endSession": {
+                "metadata": {
+                    "sessionEscalated": True,
+                    "reason": "customer_requested_specialist",
+                }
+            }
+        },
+        {},
+    )
+    assert camel == CesEndSessionSignal(
+        has_end_session=True,
+        session_escalated=True,
+        reason="customer_requested_specialist",
+    )
+
+    snake = parse_ces_end_session_frame(
+        {},
+        {
+            "end_session": {
+                "metadata": {
+                    "session_escalated": True,
+                    "reason": "escalate_to_human",
+                }
+            }
+        },
+    )
+    assert snake.has_end_session is True
+    assert snake.session_escalated is True
+    assert snake.reason == "escalate_to_human"
+
+
+# Covers: Stage2-Bidi-ParseNormalCloseout
+def test_parse_ces_end_session_frame_distinguishes_normal_closeout_and_non_terminal() -> (
+    None
+):
+    closeout = parse_ces_end_session_frame(
+        {"endSession": {"metadata": {"reason": "consultation_complete"}}},
+        {},
+    )
+    assert closeout.has_end_session is True
+    assert closeout.session_escalated is False
+    assert closeout.reason == "consultation_complete"
+
+    non_terminal = parse_ces_end_session_frame({"sessionOutput": {"text": "Hi"}}, {})
+    assert non_terminal.has_end_session is False
+    assert non_terminal.session_escalated is False
+
+
+# Covers: Stage2-Bidi-RoomName
+def test_build_gecx_handoff_room_name_sanitizes_and_fails_fast_on_empty() -> None:
+    room: str = build_gecx_handoff_room_name("session-abc_123/xyz")
+    assert room.startswith("gecx-handoff-")
+    assert "/" not in room
+
+    with pytest.raises(ValueError, match="session_id"):
+        build_gecx_handoff_room_name("   ")
+
+
+# Covers: Stage2-Bidi-TerminalEvent
+def test_build_voice_terminal_event_emits_session_escalated_with_livekit_grant() -> (
+    None
+):
+    signal = CesEndSessionSignal(
+        has_end_session=True,
+        session_escalated=True,
+        reason="escalate_to_human",
+    )
+    grant = GecxHandoffRoomGrant(
+        escalation_id="esc-001",
+        room_name="gecx-handoff-sess123",
+        livekit_token="jwt-customer-token",
+    )
+    event: dict[str, str] = build_voice_terminal_event(
+        signal, "sess123", "app-456", grant
+    )
+    assert event == {
+        "type": "SESSION_ESCALATED",
+        "session_id": "sess123",
+        "app_id": "app-456",
+        "reason": "escalate_to_human",
+        "escalation_id": "esc-001",
+        "room_name": "gecx-handoff-sess123",
+        "livekit_token": "jwt-customer-token",
+    }
+
+    with pytest.raises(ValueError, match="handoff"):
+        build_voice_terminal_event(signal, "sess123", "app-456", None)
+
+    normal_signal = CesEndSessionSignal(
+        has_end_session=True,
+        session_escalated=False,
+        reason="done",
+    )
+    assert build_voice_terminal_event(normal_signal, "sess123", "app-456", None) == {
+        "type": "SESSION_END",
+        "reason": "CES_END_SESSION",
+    }
+
+
+# Covers: Stage2-Bidi-Act1TranscriptMerge
+def test_append_act1_transcript_turn_merges_cumulative_hypotheses_cleanly() -> None:
+    turns: list[dict[str, str]] = []
+    append_act1_transcript_turn(turns, "agent", "Hi, I'm Nova.", replace_previous=True)
+    append_act1_transcript_turn(
+        turns,
+        "agent",
+        "Hi, I'm Nova. How can I help?",
+        replace_previous=True,
+    )
+    append_act1_transcript_turn(turns, "user", "I need", replace_previous=True)
+    append_act1_transcript_turn(
+        turns, "user", "I need a human specialist.", replace_previous=True
+    )
+    append_act1_transcript_turn(turns, "user", "   ", replace_previous=True)
+
+    assert turns == [
+        {"author": "agent", "text": "Hi, I'm Nova. How can I help?"},
+        {"author": "user", "text": "I need a human specialist."},
+    ]

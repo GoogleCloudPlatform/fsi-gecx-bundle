@@ -698,7 +698,7 @@ def test_voice_bundle_has_safe_idle_redaction_and_mcp_references():
     agent = yaml.safe_load((AGENT_DIR / "Credit_Card_Support_Agent.yaml").read_text())
     assert agent["modelSettings"]["model"] == "gemini-3.1-flash-live"
     assert agent.get("tools", []) == ["set_conversation_language"]
-    assert agent["childAgents"] == ["Session Closeout Agent"]
+    assert agent["childAgents"] == ["Session Closeout Agent", "Human Escalation Agent"]
     assert "beforeModelCallbacks" not in agent
     assert set(agent["toolsets"][0]["toolIds"]) == {
         "get_open_fraud_alert",
@@ -751,7 +751,7 @@ def test_voice_bundle_isolates_native_session_end_in_closeout_agent():
     closeout_instruction = (CLOSEOUT_AGENT_DIR / "instruction.txt").read_text()
 
     assert "end_session" not in support_agent.get("tools", [])
-    assert support_agent["childAgents"] == ["Session Closeout Agent"]
+    assert support_agent["childAgents"] == ["Session Closeout Agent", "Human Escalation Agent"]
     assert support_agent["transferRules"] == [
         {
             "childAgent": "Session Closeout Agent",
