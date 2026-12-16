@@ -21,6 +21,7 @@ from livekit import api as lk_api
 
 from models.authentication import ValidatedToken
 from models.support import Escalation
+from repositories.accounts import AccountsRepository
 from repositories.support import SupportRepository
 from utils.log_safety import stable_log_reference
 
@@ -182,6 +183,29 @@ class SupportService:
             )
             raise HTTPException(status_code=500, detail="Escalation request failed.")
 
+    def abandon_customer_escalation(
+        self, escalation_id: str, customer_uid: str | None
+    ) -> Dict[str, Any]:
+        """Abandon an escalation on behalf of the customer who owns it.
+
+        Escalations owned by someone else are reported exactly like missing
+        ones so the response does not reveal which escalation IDs exist.
+        """
+        escalation = self.repo.get_by_id(escalation_id)
+        if not escalation or not self._is_owned_by(escalation, customer_uid):
+            raise HTTPException(status_code=404, detail="Escalation not found.")
+        return self._mark_abandoned(escalation, escalation_id)
+
+    def _is_owned_by(self, escalation: Escalation, customer_uid: str | None) -> bool:
+        # Escalations store either the auth-provider UID (voice agent path) or
+        # the internal user UUID (server-side handoff path).
+        if not customer_uid:
+            return False
+        if escalation.customer_id == customer_uid:
+            return True
+        user = AccountsRepository(self.db).get_user_by_auth_provider_uid(customer_uid)
+        return user is not None and escalation.customer_id == str(user.id)
+
     def abandon_escalation(self, escalation_id: str) -> Dict[str, Any]:
         logger.info(
             "Abandoning escalation escalation_ref=%s",
@@ -190,7 +214,11 @@ class SupportService:
         escalation = self.repo.get_by_id(escalation_id)
         if not escalation:
             raise HTTPException(status_code=404, detail="Escalation not found.")
+        return self._mark_abandoned(escalation, escalation_id)
 
+    def _mark_abandoned(
+        self, escalation: Escalation, escalation_id: str
+    ) -> Dict[str, Any]:
         try:
             escalation.status = "ABANDONED"
             self.repo.save(escalation)

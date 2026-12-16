@@ -228,6 +228,11 @@ resource "google_cloud_run_v2_service" "banking_service" {
         value = join(",", local.database_iam_support_users)
       }
 
+      env {
+        name  = "SUPPORT_EMAIL_DOMAINS"
+        value = join(",", var.support_email_domains)
+      }
+
       dynamic "env" {
         for_each = length(local.full_reset_operator_emails) > 0 ? [1] : []
         content {

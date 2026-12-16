@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 from pydantic import BaseModel, Field
 
 from utils.database import get_db
-from utils.auth import get_current_user
+from utils.auth import get_current_user, has_support_staff_access, require_support_staff
 from models.authentication import ValidatedToken
 from services.support import SupportService
 
@@ -39,7 +39,7 @@ class EscalationPayload(BaseModel):
     escalation_id: str | None = None
 
 
-@router.get("/escalations")
+@router.get("/escalations", dependencies=[Depends(require_support_staff)])
 def list_pending_escalations(
     service: SupportService = Depends(get_support_service)
 ):
@@ -50,12 +50,12 @@ def list_pending_escalations(
 def get_human_agent_token(
     room_name: str,
     service: SupportService = Depends(get_support_service),
-    user_data: ValidatedToken = Depends(get_current_user)
+    user_data: ValidatedToken = Depends(require_support_staff)
 ):
     return service.get_human_agent_token(room_name, user_data)
 
 
-@router.post("/escalations/{escalation_id}/complete")
+@router.post("/escalations/{escalation_id}/complete", dependencies=[Depends(require_support_staff)])
 def complete_escalation(
     escalation_id: str,
     service: SupportService = Depends(get_support_service)
@@ -63,7 +63,7 @@ def complete_escalation(
     return service.complete_escalation(escalation_id)
 
 
-@router.post("/escalate")
+@router.post("/escalate", dependencies=[Depends(require_support_staff)])
 def escalate_session(
     payload: EscalationPayload,
     service: SupportService = Depends(get_support_service)
@@ -74,6 +74,9 @@ def escalate_session(
 @router.post("/escalations/{escalation_id}/abandon")
 def abandon_escalation(
     escalation_id: str,
-    service: SupportService = Depends(get_support_service)
+    service: SupportService = Depends(get_support_service),
+    caller: ValidatedToken = Depends(get_current_user),
 ):
-    return service.abandon_escalation(escalation_id)
+    if has_support_staff_access(caller):
+        return service.abandon_escalation(escalation_id)
+    return service.abandon_customer_escalation(escalation_id, caller.user_id)
