@@ -56,9 +56,13 @@ import { consoleUrl } from '../utils/consoleAccess.js';
 import { formatVoiceLedgerAmount } from '../utils/voiceLedger.js';
 import {
   connectSilentPcmSink,
+  microphoneConstraints,
+  microphoneErrorMessage,
   pcmFrameForMicrophoneState,
+  persistAudioDeviceSelection,
   remainingPlayoutSeconds,
 } from '../utils/gecxAudio.js';
+import useGecxEscalationHandoff from '../hooks/useGecxEscalationHandoff.js';
 import { mergeGecxTranscript } from '../utils/gecxTranscript.js';
 import { applyRuntimeProposalStatus } from '../utils/proposalTrace.js';
 import GcpInfoModal from './GcpInfoModal.jsx';
@@ -76,39 +80,6 @@ const AUDIO_INPUT_STORAGE_KEY = 'voice-support-audio-input';
 const AUDIO_OUTPUT_STORAGE_KEY = 'voice-support-audio-output';
 const GECX_INPUT_CHUNK_DURATION_SECONDS = 0.08;
 const GECX_PLAYOUT_LOOKAHEAD_SECONDS = 0.2;
-
-function persistAudioDeviceSelection(storageKey, deviceId) {
-  if (deviceId) {
-    localStorage.setItem(storageKey, deviceId);
-  } else {
-    localStorage.removeItem(storageKey);
-  }
-}
-
-function microphoneConstraints(deviceId) {
-  return {
-    audio: {
-      ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
-      channelCount: 1,
-      echoCancellation: true,
-      // Preserve speech energy through browser resampling. CES performs the
-      // negotiated stream's noise suppression; a second browser gate was
-      // clipping peaks and discarding short customer utterances.
-      noiseSuppression: false,
-      autoGainControl: false,
-    },
-  };
-}
-
-function microphoneErrorMessage(error) {
-  if (error?.name === 'NotAllowedError') {
-    return 'Microphone permission denied. Enable microphone access in browser settings.';
-  }
-  if (error?.name === 'NotFoundError' || error?.name === 'OverconstrainedError') {
-    return 'The selected microphone is no longer available. Choose another audio input and try again.';
-  }
-  return 'Failed to access the selected microphone or establish the call connection.';
-}
 
 function FraudStep({ label, complete, isLast = false }) {
   return (
@@ -688,7 +659,7 @@ export default function VoiceSupportView({ customerProfile }) {
 
   const endConsultation = useCallback(() => {
     if (engine === 'gecx') {
-      return cleanupGecxSession();
+      cleanupGecxSession();
     }
     if (disconnectTimerRef.current) {
       clearTimeout(disconnectTimerRef.current);
@@ -730,7 +701,7 @@ export default function VoiceSupportView({ customerProfile }) {
 
   const startDisconnectCountdown = useCallback(() => {
     if (disconnectTimerRef.current) return; // already scheduled
-    if (engine === 'gecx') {
+    if (engine === 'gecx' && !roomRef.current) {
       setTranscripts(prev => [...prev, { author: 'system', text: 'Consultation complete.' }]);
       cleanupGecxSession({ drainPlayout: true });
       return;
@@ -848,7 +819,7 @@ export default function VoiceSupportView({ customerProfile }) {
       let newStream = null;
       let newSourceNode = null;
       try {
-        if (engine === 'livekit' && roomRef.current) {
+        if ((engine === 'livekit' || roomRef.current) && roomRef.current) {
           await roomRef.current.switchActiveDevice('audioinput', selectedAudioInputId);
           if (cancelled) return;
           appliedAudioInputIdRef.current = selectedAudioInputId;
@@ -905,7 +876,7 @@ export default function VoiceSupportView({ customerProfile }) {
 
     async function swapSpeaker() {
       try {
-        if (engine === 'livekit' && roomRef.current) {
+        if ((engine === 'livekit' || roomRef.current) && roomRef.current) {
           await roomRef.current.switchActiveDevice('audiooutput', selectedAudioOutputId);
           if (cancelled) return;
           appliedAudioOutputIdRef.current = selectedAudioOutputId;
@@ -1175,6 +1146,14 @@ export default function VoiceSupportView({ customerProfile }) {
     nextPlayoutTimeRef.current = playTime + audioBuffer.duration;
   };
 
+  const { handleGecxEscalation } = useGecxEscalationHandoff({
+    roomRef, cleanupGecxSession, selectedAudioInputId, micEnabled, voiceLocale, voiceLocaleRef,
+    setIsConnected, setIsConnecting, setIsHumanAgentActive, setHumanAgentName,
+    setTranscripts, setErrorMessage, setCreditLimit, setAvailableCredit,
+    setClearedBalance, setHighlightedTxId, refreshCreditCardData,
+    handleOperationalVoiceEvent, startDisconnectCountdown, onHandoffEnd: endConsultation,
+  });
+
   const handleGecxControlMessage = useCallback((payload) => {
     recordDiagnosticEvent(payload);
     if (handleOperationalVoiceEvent(payload)) return;
@@ -1214,10 +1193,13 @@ export default function VoiceSupportView({ customerProfile }) {
       stopPlayoutQueue();
     } else if (payload.type === 'ERROR') {
       setErrorMessage(payload.message);
+    } else if (payload.type === 'SESSION_ESCALATED') {
+      handleGecxEscalation(payload);
     } else if (payload.type === DataChannelEvent.SESSION_END) {
       startDisconnectCountdown();
     }
   }, [
+    handleGecxEscalation,
     handleOperationalVoiceEvent,
     recordDiagnosticEvent,
     startDisconnectCountdown,
@@ -1318,6 +1300,7 @@ export default function VoiceSupportView({ customerProfile }) {
       };
 
       ws.onclose = (e) => {
+        if (wsRef.current !== ws) return;
         console.log(`GECX WebSocket closed: ${e.code} | ${e.reason}`);
         rejectAudioConfig?.(new Error(`GECX WebSocket closed before audio setup: ${e.code}`));
         if (e.code === 4001) {
@@ -1748,14 +1731,10 @@ export default function VoiceSupportView({ customerProfile }) {
 
   const toggleMute = async () => {
     const enabled = !micEnabled;
-    if (engine === 'gecx') {
-      setMicEnabled(enabled);
-    } else {
-      if (roomRef.current) {
-        await roomRef.current.localParticipant.setMicrophoneEnabled(enabled);
-      }
-      setMicEnabled(enabled);
+    if (roomRef.current) {
+      await roomRef.current.localParticipant.setMicrophoneEnabled(enabled);
     }
+    setMicEnabled(enabled);
   };
 
   const showAvatarPanel = mode === 'video' && isConnected && agentMode !== 'audio';
@@ -2113,12 +2092,12 @@ export default function VoiceSupportView({ customerProfile }) {
                   <div className={`max-w-[80%] rounded-2xl px-4 py-2.5 shadow-sm text-sm ${
                     isUser
                       ? 'bg-blue-600 text-white rounded-br-none'
-                      : isHumanAgentActive && t.author === 'agent'
+                      : isHumanAgentActive && (t.author === 'agent' || t.author === 'human_agent')
                         ? 'bg-indigo-600 text-white rounded-bl-none'
                         : 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 rounded-bl-none border border-slate-200/50 dark:border-transparent'
                   }`}>
                     <p className="text-[9px] uppercase tracking-wide text-slate-500 dark:text-slate-400 font-bold mb-0.5">
-                      {isUser ? 'You' : isHumanAgentActive ? 'Supervisor' : 'AI Assistant'}
+                      {isUser ? 'You' : (isHumanAgentActive || t.author === 'human_agent') ? 'Supervisor' : 'AI Assistant'}
                     </p>
                     <p className="leading-relaxed">{t.text}</p>
                   </div>
