@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import uuid
+
 import pytest
 from fastapi import status
 from httpx import AsyncClient, ASGITransport
@@ -20,7 +22,10 @@ from sqlalchemy.pool import StaticPool
 from sqlalchemy.orm import sessionmaker
 
 from main import app
+from utils.auth import PROJECT_ID, get_current_user
 from utils.database import Base, get_db
+from models.authentication import ValidatedToken
+from models.identity import User
 from models.support import Escalation
 
 # In-memory SQLite with StaticPool for thread-safe session sharing
@@ -136,3 +141,204 @@ async def test_get_agent_token_not_found(async_client):
     response = await async_client.post("/support/token?room_name=room-non-existent", headers=headers)
     assert response.status_code == status.HTTP_404_NOT_FOUND
     assert response.json()["detail"] == "No active or pending escalation found for this room."
+
+
+# --- Authorization (deployed mode) ---------------------------------------
+
+CUSTOMER_A_UID = "firebase-uid-customer-a"
+CUSTOMER_B_UID = "firebase-uid-customer-b"
+STAFF = ValidatedToken(claims={"sub": "staff-uid", "email": "support.agent@google.com"})
+VOICE_AGENT_SA = ValidatedToken(
+    claims={
+        "sub": "voice-agent-sa-id",
+        "email": f"voice-agent-sa@{PROJECT_ID}.iam.gserviceaccount.com",
+    }
+)
+CUSTOMER_A = ValidatedToken(claims={"sub": CUSTOMER_A_UID, "email": "a@gmail.com"})
+CUSTOMER_B = ValidatedToken(claims={"sub": CUSTOMER_B_UID, "email": "b@gmail.com"})
+
+
+@pytest.fixture
+def deployed(monkeypatch):
+    """Run as Cloud Run does, so the local-development relaxation is off."""
+    monkeypatch.setenv("K_SERVICE", "banking-service")
+
+
+@pytest.fixture
+def act_as():
+    previous = app.dependency_overrides.get(get_current_user)
+
+    def _act_as(token: ValidatedToken):
+        app.dependency_overrides[get_current_user] = lambda: token
+
+    yield _act_as
+    if previous is None:
+        app.dependency_overrides.pop(get_current_user, None)
+    else:
+        app.dependency_overrides[get_current_user] = previous
+
+
+@pytest.fixture
+def customers(db_session):
+    users = {
+        uid: User(auth_provider_uid=uid, email=f"{uid}@gmail.com")
+        for uid in (CUSTOMER_A_UID, CUSTOMER_B_UID)
+    }
+    db_session.add_all(users.values())
+    db_session.commit()
+    return users
+
+
+@pytest.fixture
+def escalation(db_session):
+    esc = Escalation(
+        room_name=f"room-{CUSTOMER_A_UID}",
+        customer_id=CUSTOMER_A_UID,
+        reason="Supervisor Takeover",
+        status="PENDING",
+        transcript=[{"author": "user", "text": "original"}],
+    )
+    db_session.add(esc)
+    db_session.commit()
+    return esc
+
+
+def _staff_only_requests(esc: Escalation) -> list[tuple[str, str, dict | None]]:
+    return [
+        ("GET", "/support/escalations", None),
+        ("POST", f"/support/token?room_name={esc.room_name}", None),
+        ("POST", f"/support/escalations/{esc.id}/complete", None),
+        (
+            "POST",
+            "/support/escalate",
+            {
+                "room_name": "room-other",
+                "customer_id": CUSTOMER_B_UID,
+                "reason": "overwrite",
+                "transcript": [],
+                "escalation_id": str(esc.id),
+            },
+        ),
+        (
+            "POST",
+            "/support/escalate",
+            {"room_name": "room-new", "customer_id": CUSTOMER_B_UID, "reason": "new"},
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    "request_index",
+    range(5),
+    ids=["list", "token", "complete", "escalate_update", "escalate_create"],
+)
+async def test_customer_is_forbidden_from_staff_routes(
+    async_client, db_session, deployed, act_as, escalation, request_index
+):
+    act_as(CUSTOMER_A)
+    method, url, body = _staff_only_requests(escalation)[request_index]
+
+    response = await async_client.request(method, url, json=body)
+
+    assert response.status_code == status.HTTP_403_FORBIDDEN
+    db_session.refresh(escalation)
+    assert escalation.status == "PENDING"
+    assert escalation.assigned_to is None
+    assert escalation.transcript == [{"author": "user", "text": "original"}]
+    assert db_session.query(Escalation).count() == 1
+
+
+async def test_staff_can_list_take_over_and_complete(
+    async_client, db_session, deployed, act_as, escalation
+):
+    act_as(STAFF)
+
+    listed = await async_client.get("/support/escalations")
+    assert listed.status_code == status.HTTP_200_OK
+    assert [row["id"] for row in listed.json()] == [escalation.id]
+
+    token = await async_client.post(f"/support/token?room_name={escalation.room_name}")
+    assert token.status_code == status.HTTP_200_OK
+    assert token.json()["escalation_id"] == escalation.id
+
+    completed = await async_client.post(f"/support/escalations/{escalation.id}/complete")
+    assert completed.status_code == status.HTTP_200_OK
+    db_session.refresh(escalation)
+    assert escalation.status == "COMPLETED"
+    assert escalation.assigned_to == "support.agent@google.com"
+
+
+@pytest.mark.parametrize("identity", [STAFF, VOICE_AGENT_SA], ids=["staff", "voice_agent_sa"])
+async def test_staff_identities_can_escalate_and_abandon(
+    async_client, db_session, deployed, act_as, identity
+):
+    act_as(identity)
+    payload = {"room_name": "room-x", "customer_id": CUSTOMER_A_UID, "reason": "handoff"}
+
+    created = await async_client.post("/support/escalate", json=payload)
+    assert created.status_code == status.HTTP_200_OK
+    escalation_id = created.json()["escalation_id"]
+
+    updated = await async_client.post(
+        "/support/escalate",
+        json={**payload, "escalation_id": escalation_id, "transcript": [{"author": "user", "text": "hi"}]},
+    )
+    assert updated.status_code == status.HTTP_200_OK
+
+    abandoned = await async_client.post(f"/support/escalations/{escalation_id}/abandon")
+    assert abandoned.status_code == status.HTTP_200_OK
+    stored = db_session.get(Escalation, escalation_id)
+    assert stored.status == "ABANDONED"
+    assert stored.transcript == [{"author": "user", "text": "hi"}]
+
+
+def _owner_reference(customers, stored_as: str) -> str:
+    user = customers[CUSTOMER_A_UID]
+    return CUSTOMER_A_UID if stored_as == "auth_uid" else str(user.id)
+
+
+@pytest.mark.parametrize("stored_as", ["auth_uid", "user_uuid"])
+async def test_customer_can_abandon_own_escalation(
+    async_client, db_session, deployed, act_as, customers, escalation, stored_as
+):
+    escalation.customer_id = _owner_reference(customers, stored_as)
+    db_session.commit()
+    act_as(CUSTOMER_A)
+
+    response = await async_client.post(f"/support/escalations/{escalation.id}/abandon")
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json() == {"status": "SUCCESS", "escalation_id": escalation.id}
+    db_session.refresh(escalation)
+    assert escalation.status == "ABANDONED"
+
+
+@pytest.mark.parametrize("stored_as", ["auth_uid", "user_uuid"])
+async def test_customer_cannot_abandon_another_customers_escalation(
+    async_client, db_session, deployed, act_as, customers, escalation, stored_as
+):
+    escalation.customer_id = _owner_reference(customers, stored_as)
+    db_session.commit()
+    act_as(CUSTOMER_B)
+
+    response = await async_client.post(f"/support/escalations/{escalation.id}/abandon")
+    missing = await async_client.post(f"/support/escalations/{uuid.uuid4()}/abandon")
+
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+    assert response.json() == missing.json()
+    db_session.refresh(escalation)
+    assert escalation.status == "PENDING"
+
+
+async def test_customer_without_user_record_cannot_abandon_by_uuid(
+    async_client, db_session, deployed, act_as, customers, escalation
+):
+    escalation.customer_id = str(customers[CUSTOMER_A_UID].id)
+    db_session.commit()
+    act_as(ValidatedToken(claims={"sub": "unregistered-uid", "email": "c@gmail.com"}))
+
+    response = await async_client.post(f"/support/escalations/{escalation.id}/abandon")
+
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+    db_session.refresh(escalation)
+    assert escalation.status == "PENDING"

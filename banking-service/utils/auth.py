@@ -79,6 +79,16 @@ def has_admin_access(token: ValidatedToken) -> bool:
     )
 
 
+def has_support_staff_access(token: ValidatedToken) -> bool:
+    """Return whether the caller may operate the human-support escalation queue.
+
+    Local development resolves every request to a shared mock identity, so the
+    check is relaxed there in the same way as has_admin_access. Cloud Run always
+    sets K_SERVICE, so deployed services require a real support-staff identity.
+    """
+    return is_running_locally() or is_support_staff(token)
+
+
 def is_ces_service_agent(token: ValidatedToken) -> bool:
     """Return whether the verified caller is this project's CES service agent."""
     if not token or not hasattr(token, "claims"):
@@ -384,6 +394,16 @@ async def require_admin_user(
         return token
     raise HTTPException(
         status_code=403, detail="Admin access is required for this operation."
+    )
+
+
+async def require_support_staff(
+    token: ValidatedToken = Depends(get_current_user),
+) -> ValidatedToken:
+    if has_support_staff_access(token):
+        return token
+    raise HTTPException(
+        status_code=403, detail="Support staff access is required for this operation."
     )
 
 
