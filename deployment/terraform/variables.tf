@@ -686,3 +686,27 @@ variable "gemini_enterprise_app" {
     error_message = "gemini_enterprise_app.engine_id must be a valid lowercase resource ID and display_name must not be empty."
   }
 }
+
+variable "enable_agent_assist" {
+  type        = bool
+  description = "Opt-in toggle for Agent Assist Companion Agent Pub/Sub, IAM, and Cloud Run environment configuration."
+  default     = false
+}
+
+variable "agent_assist_dialogflow_location" {
+  type        = string
+  description = "Dialogflow API location for Agent Assist Companion Agent resources."
+  default     = "global"
+}
+
+variable "agent_assist_conversation_profile_id" {
+  type        = string
+  description = "Full Dialogflow ConversationProfile resource name used by Agent Assist."
+  default     = ""
+}
+
+variable "agent_assist_scenario_config_path" {
+  type        = string
+  description = "Path to the Agent Assist scenario configuration JSON file relative to banking-service."
+  default     = "config/agent_assist/scenario_fraud_escalation.json"
+}
