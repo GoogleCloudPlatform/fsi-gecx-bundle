@@ -573,6 +573,20 @@ variable "data_generator_operator_email_domains" {
   default     = ["google.com", "gcp.solutions", "altostrat.com"]
 }
 
+variable "support_email_domains" {
+  type        = list(string)
+  description = "Email domains whose verified users are treated as banking-service support staff (supervisor queue, takeover, and customer-targeted support actions)."
+  default     = ["google.com", "gcp.solutions", "altostrat.com"]
+
+  validation {
+    condition = length(var.support_email_domains) > 0 && alltrue([
+      for domain in var.support_email_domains :
+      can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$", domain))
+    ])
+    error_message = "support_email_domains must be a non-empty list of lowercase domain names without '@'."
+  }
+}
+
 variable "data_generator_synthetic_alert_followup_rate" {
   type        = number
   description = "Probability that a synthetic fraud-pattern alert receives a scheduled customer follow-up action."

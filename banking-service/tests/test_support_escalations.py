@@ -22,7 +22,8 @@ from sqlalchemy.pool import StaticPool
 from sqlalchemy.orm import sessionmaker
 
 from main import app
-from utils.auth import PROJECT_ID, get_current_user
+import utils.auth as auth
+from utils.auth import PROJECT_ID, get_current_user, is_support_staff
 from utils.database import Base, get_db
 from models.authentication import ValidatedToken
 from models.identity import User
@@ -147,7 +148,9 @@ async def test_get_agent_token_not_found(async_client):
 
 CUSTOMER_A_UID = "firebase-uid-customer-a"
 CUSTOMER_B_UID = "firebase-uid-customer-b"
-STAFF = ValidatedToken(claims={"sub": "staff-uid", "email": "support.agent@google.com"})
+STAFF = ValidatedToken(
+    claims={"sub": "staff-uid", "email": "support.agent@google.com", "email_verified": True}
+)
 VOICE_AGENT_SA = ValidatedToken(
     claims={
         "sub": "voice-agent-sa-id",
@@ -342,3 +345,97 @@ async def test_customer_without_user_record_cannot_abandon_by_uuid(
     assert response.status_code == status.HTTP_404_NOT_FOUND
     db_session.refresh(escalation)
     assert escalation.status == "PENDING"
+
+
+@pytest.mark.parametrize(
+    "claims",
+    [{"email": "c@gmail.com"}, {"sub": "", "email": "c@gmail.com"}],
+    ids=["no_sub", "empty_sub"],
+)
+async def test_caller_without_uid_cannot_abandon(
+    async_client, db_session, deployed, act_as, escalation, claims
+):
+    escalation.customer_id = ""
+    db_session.commit()
+    act_as(ValidatedToken(claims=claims))
+
+    response = await async_client.post(f"/support/escalations/{escalation.id}/abandon")
+
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+    db_session.refresh(escalation)
+    assert escalation.status == "PENDING"
+
+
+CES_AGENT_EMAIL = "service-123@gcp-sa-ces.iam.gserviceaccount.com"
+
+
+@pytest.mark.parametrize(
+    "claims",
+    [
+        {"email": "x@google.com.evil.test", "email_verified": True},
+        {"email": "x@notgoogle.com", "email_verified": True},
+        {"email": "x@novahorizon.com", "email_verified": True},
+        {"email_verified": True},
+        {"email": CES_AGENT_EMAIL, "email_verified": True},
+        {"email": "x@google.com", "email_verified": False},
+        {"email": "x@google.com"},
+        {"email": "underwriter@nova.horizon"},
+    ],
+    ids=[
+        "suffix_lookalike",
+        "prefix_lookalike",
+        "removed_domain",
+        "no_email",
+        "ces_service_agent",
+        "unverified_staff_domain",
+        "missing_verified_claim",
+        "local_only_profile",
+    ],
+)
+async def test_non_staff_identities_are_forbidden(
+    async_client, deployed, act_as, monkeypatch, claims
+):
+    monkeypatch.setenv("CES_SERVICE_AGENT_EMAIL", CES_AGENT_EMAIL)
+    act_as(ValidatedToken(claims={"sub": "caller", **claims}))
+
+    response = await async_client.get("/support/escalations")
+
+    assert response.status_code == status.HTTP_403_FORBIDDEN
+
+
+@pytest.mark.parametrize(
+    "email", ["Support.Agent@GOOGLE.COM", "agent@altostrat.com", "agent@gcp.solutions"]
+)
+async def test_verified_staff_domains_are_accepted(async_client, deployed, act_as, email):
+    act_as(ValidatedToken(claims={"sub": "staff", "email": email, "email_verified": True}))
+
+    response = await async_client.get("/support/escalations")
+
+    assert response.status_code == status.HTTP_200_OK
+
+
+def test_staff_domain_configuration_is_normalized():
+    assert auth._parse_email_domains(" Google.com, ,ALTOSTRAT.com,") == frozenset(
+        {"google.com", "altostrat.com"}
+    )
+
+
+def test_local_support_profile_is_only_staff_when_running_locally(monkeypatch):
+    token = ValidatedToken(claims={"email": "underwriter@nova.horizon"})
+
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    assert is_support_staff(token) is True
+    monkeypatch.setenv("K_SERVICE", "banking-service")
+    assert is_support_staff(token) is False
+
+
+@pytest.mark.parametrize("verified", [True, False, None])
+def test_firebase_validation_preserves_email_verified(monkeypatch, verified):
+    decoded = {"uid": "uid-1", "aud": "proj", "email": "a@google.com", "exp": 1}
+    if verified is not None:
+        decoded["email_verified"] = verified
+    monkeypatch.setattr(auth.firebase_auth, "verify_id_token", lambda _token: decoded)
+
+    claims = auth.validate_firebase_token("token").claims
+
+    assert claims["email_verified"] is (verified is True)

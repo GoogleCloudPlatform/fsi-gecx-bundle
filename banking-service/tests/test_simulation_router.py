@@ -825,7 +825,7 @@ async def test_inject_anomaly_success(mock_get_tokens, mock_send_multicast, mock
     assert voice_context["credit_account"]["credit_limit"]["display_text"] == "USD 10,000.00"
     assert voice_context["credit_account"]["product_maximum_limit"] == catalog_view.max_credit_limit.model_dump(mode="json")
 
-    mock_claims = {"sub": "voice-agent-sa", "email": "support.agent@google.com"}
+    mock_claims = {"sub": "voice-agent-sa", "email": "support.agent@google.com", "email_verified": True}
     support_context_response = await async_client.get(
         "/credit-card/voice/context",
         headers={"x-target-customer-id": "presenter-2"},

@@ -194,7 +194,7 @@ class SupportService:
         escalation = self.repo.get_by_id(escalation_id)
         if not escalation or not self._is_owned_by(escalation, customer_uid):
             raise HTTPException(status_code=404, detail="Escalation not found.")
-        return self.abandon_escalation(escalation_id)
+        return self._mark_abandoned(escalation, escalation_id)
 
     def _is_owned_by(self, escalation: Escalation, customer_uid: str | None) -> bool:
         # Escalations store either the auth-provider UID (voice agent path) or
@@ -214,7 +214,11 @@ class SupportService:
         escalation = self.repo.get_by_id(escalation_id)
         if not escalation:
             raise HTTPException(status_code=404, detail="Escalation not found.")
+        return self._mark_abandoned(escalation, escalation_id)
 
+    def _mark_abandoned(
+        self, escalation: Escalation, escalation_id: str
+    ) -> Dict[str, Any]:
         try:
             escalation.status = "ABANDONED"
             self.repo.save(escalation)

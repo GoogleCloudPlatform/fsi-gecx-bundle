@@ -39,9 +39,19 @@ bearer_scheme = HTTPBearer(auto_error=False)
 forwarded_bearer_scheme = HTTPForwardedBearer(auto_error=False)
 
 SERVICE_NAME = "banking-service"
-SUPPORT_DOMAINS = os.getenv(
-    "SUPPORT_EMAIL_DOMAINS", "google.com,novahorizon.com"
-).split(",")
+
+
+def _parse_email_domains(raw: str) -> frozenset[str]:
+    return frozenset(
+        domain.strip().lower() for domain in raw.split(",") if domain.strip()
+    )
+
+
+SUPPORT_DOMAINS = _parse_email_domains(
+    os.getenv("SUPPORT_EMAIL_DOMAINS", "google.com,gcp.solutions,altostrat.com")
+)
+# Seeded demo profile; only honoured for local development.
+LOCAL_SUPPORT_PROFILE_EMAIL = "underwriter@nova.horizon"
 ADMIN_EMAIL_DOMAINS = os.getenv(
     "ADMIN_EMAIL_DOMAINS", "google.com,gcp.solutions,altostrat.com"
 ).split(",")
@@ -58,11 +68,15 @@ def is_support_staff(token: ValidatedToken) -> bool:
     if email == f"voice-agent-sa@{PROJECT_ID}.iam.gserviceaccount.com":
         return True
 
-    # Check domain suffix or specific mock profiles
-    domain = email.split("@")[-1]
-    if domain in SUPPORT_DOMAINS or email == "underwriter@nova.horizon":
+    if email == LOCAL_SUPPORT_PROFILE_EMAIL and is_running_locally():
         return True
-    return False
+
+    # Domain membership only proves identity when the provider has verified
+    # the address; tokens without the claim are not treated as staff.
+    if token.claims.get("email_verified") is not True:
+        return False
+    local_part, separator, domain = email.rpartition("@")
+    return bool(local_part and separator and domain.lower() in SUPPORT_DOMAINS)
 
 
 def has_admin_access(token: ValidatedToken) -> bool:
@@ -243,6 +257,7 @@ def validate_firebase_token(jwt_token: str) -> ValidatedToken:
             "sub": decoded_token.get("uid"),
             "identifier": decoded_token.get("uid"),
             "email": decoded_token.get("email"),
+            "email_verified": decoded_token.get("email_verified") is True,
             "name": decoded_token.get("name"),
             "exp": decoded_token.get("exp"),
         }
