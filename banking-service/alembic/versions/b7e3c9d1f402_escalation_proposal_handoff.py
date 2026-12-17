@@ -14,9 +14,9 @@
 
 """Proposal close-out on human escalation and one pending row per handoff room.
 
-Adds the proposal reference and allowlisted handoff summary recorded in the
-escalation transaction, and a partial unique index so a handoff room has at
-most one PENDING escalation.
+Adds the requesting support session, the proposal reference and the
+allowlisted handoff summary recorded in the escalation transaction, and a
+partial unique index so a handoff room has at most one PENDING escalation.
 
 No grants: new columns inherit the table's existing grants, and the database
 lifecycle reconcile job (scripts/database_lifecycle.py) owns schema access.
@@ -38,8 +38,8 @@ HANDOFF_CHECK = "ck_support_escalations_proposal_handoff"
 _PENDING_PREDICATE = "status = 'PENDING'"
 
 
-def upgrade():
-    duplicate = op.get_bind().execute(
+def _refuse_duplicate_pending_rooms(bind):
+    duplicate = bind.execute(
         sa.text(
             """
             SELECT room_name
@@ -58,6 +58,17 @@ def upgrade():
             "others ABANDONED (UPDATE operations.support_escalations SET "
             "status = 'ABANDONED' WHERE id IN (...)), then retry the migration."
         )
+
+
+def upgrade():
+    # Offline SQL generation cannot query; the unique index still fails closed.
+    if not op.get_context().as_sql:
+        _refuse_duplicate_pending_rooms(op.get_bind())
+    op.add_column(
+        TABLE,
+        sa.Column("support_session_id", sa.String(length=255), nullable=True),
+        schema=SCHEMA,
+    )
     op.add_column(
         TABLE,
         sa.Column("proposal_id", utils.database.UniversalUUID(), nullable=True),
@@ -90,3 +101,4 @@ def downgrade():
     op.drop_constraint(HANDOFF_CHECK, TABLE, schema=SCHEMA, type_="check")
     op.drop_column(TABLE, "proposal_handoff", schema=SCHEMA)
     op.drop_column(TABLE, "proposal_id", schema=SCHEMA)
+    op.drop_column(TABLE, "support_session_id", schema=SCHEMA)

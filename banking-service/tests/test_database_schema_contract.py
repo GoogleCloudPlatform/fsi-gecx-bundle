@@ -221,3 +221,91 @@ def test_credit_limit_decisioning_columns_match_the_runtime_models() -> None:
         "ck_user_credit_profiles_income_source",
         "ck_user_credit_profiles_income_confirmation_pair",
     }
+
+
+def _load_escalation_handoff_migration():
+    path = (
+        Path(__file__).parents[1]
+        / "alembic/versions/b7e3c9d1f402_escalation_proposal_handoff.py"
+    )
+    spec = importlib.util.spec_from_file_location("escalation_proposal_handoff", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.down_revision == "a3f8c1d5e902"
+    return module
+
+
+def _render_escalation_handoff_sql(function_name: str) -> str:
+    import io
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    module = _load_escalation_handoff_migration()
+    buffer = io.StringIO()
+    context = MigrationContext.configure(
+        dialect_name="postgresql", opts={"as_sql": True, "output_buffer": buffer}
+    )
+    module.op = Operations(context)
+    getattr(module, function_name)()
+    return buffer.getvalue()
+
+
+def test_escalation_handoff_migration_is_schema_qualified_and_reversible() -> None:
+    upgrade = _render_escalation_handoff_sql("upgrade")
+    for statement in (
+        "ALTER TABLE operations.support_escalations ADD COLUMN support_session_id VARCHAR(255)",
+        "ALTER TABLE operations.support_escalations ADD COLUMN proposal_id",
+        "ALTER TABLE operations.support_escalations ADD COLUMN proposal_handoff JSON",
+        "ADD CONSTRAINT ck_support_escalations_proposal_handoff "
+        "CHECK (proposal_id IS NULL OR proposal_handoff IS NOT NULL)",
+        "CREATE UNIQUE INDEX uq_support_escalations_pending_room ON "
+        "operations.support_escalations (room_name) WHERE status = 'PENDING'",
+    ):
+        assert statement in upgrade
+    assert "NOT NULL" not in upgrade.replace("IS NOT NULL", "")
+    assert "GRANT " not in upgrade
+
+    downgrade = _render_escalation_handoff_sql("downgrade")
+    for statement in (
+        "DROP INDEX operations.uq_support_escalations_pending_room",
+        "DROP CONSTRAINT ck_support_escalations_proposal_handoff",
+        "ALTER TABLE operations.support_escalations DROP COLUMN proposal_handoff",
+        "ALTER TABLE operations.support_escalations DROP COLUMN proposal_id",
+        "ALTER TABLE operations.support_escalations DROP COLUMN support_session_id",
+    ):
+        assert statement in downgrade
+
+
+def test_escalation_handoff_upgrade_refuses_duplicate_pending_rooms() -> None:
+    from types import SimpleNamespace
+
+    import pytest
+
+    module = _load_escalation_handoff_migration()
+    applied = []
+    bind = SimpleNamespace(
+        execute=lambda _query: SimpleNamespace(first=lambda: ("dup-room",))
+    )
+    module.op = SimpleNamespace(
+        get_context=lambda: SimpleNamespace(as_sql=False),
+        get_bind=lambda: bind,
+        add_column=lambda *args, **kwargs: applied.append(args),
+    )
+
+    with pytest.raises(RuntimeError, match="mark the others ABANDONED"):
+        module.upgrade()
+    assert applied == []
+
+
+def test_escalation_columns_match_the_runtime_model() -> None:
+    from models.support import Escalation
+
+    columns = _column_contract(Escalation.__table__)
+    assert columns["support_session_id"] == ("VARCHAR(255)", True)
+    assert columns["proposal_id"][1] is True
+    assert columns["proposal_handoff"] == ("JSON", True)
+    assert ("uq_support_escalations_pending_room", ("room_name",), True) in (
+        _index_contract(Escalation.__table__)
+    )

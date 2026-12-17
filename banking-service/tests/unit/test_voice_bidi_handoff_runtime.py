@@ -26,7 +26,11 @@ from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
+from models.action_proposal import ActionProposal
+from models.audit import AuditOutbox
 from models.ces_escalation import CesEndSessionSignal, GecxHandoffRoomGrant
+from models.identity import User
+from models.playbook import Playbook, PlaybookChangeRequest, PlaybookRevision
 from models.support import Escalation
 from services.support import SupportService
 from services.voice_bidi_handoff import (
@@ -38,7 +42,12 @@ from utils.database import create_db_engine
 
 def _new_sqlite_session(tmp_path: Path, filename: str) -> Session:
     engine = create_db_engine(f"sqlite:///{tmp_path / filename}")
-    Escalation.__table__.create(bind=engine, checkfirst=True)
+    # Everything proposal close-out reads, so the handoff runs its real path.
+    for model in (
+        Playbook, PlaybookRevision, PlaybookChangeRequest, User, ActionProposal,
+        AuditOutbox, Escalation,
+    ):
+        model.__table__.create(bind=engine, checkfirst=True)
     factory = sessionmaker(autocommit=False, autoflush=False, bind=engine)
     return factory()
 
@@ -58,6 +67,8 @@ def test_create_gecx_handoff_persists_sanitized_pending_row_and_is_idempotent(
 ) -> None:
     db: Session = _new_sqlite_session(tmp_path, "handoff_ok.db")
     try:
+        db.add(User(auth_provider_uid="cust-101", email="cust-101@example.com"))
+        db.commit()
         service = SupportService(db)
         grant_first: GecxHandoffRoomGrant = service.create_gecx_handoff(
             customer_id="cust-101",
@@ -88,6 +99,11 @@ def test_create_gecx_handoff_persists_sanitized_pending_row_and_is_idempotent(
         assert isinstance(row.transcript, list) and len(row.transcript) == 1
         assert "4111" not in row.transcript[0]["text"]
         assert "3065" in row.transcript[0]["text"]
+        # Close-out ran for a resolvable customer with no proposal in scope;
+        # it neither failed nor attached a proposal.
+        assert row.support_session_id == "ces-support-001"
+        assert row.proposal_id is None
+        assert row.proposal_handoff is None
 
         claims: dict[str, object] = _decode_jwt_claims(grant_first.livekit_token)
         assert claims["sub"] == "user-cust-101"

@@ -420,3 +420,109 @@ def test_adk_escalation_without_scope_leaves_proposals_alone(
     db.expire_all()
     assert db.get(Escalation, result["escalation_id"]).proposal_handoff is None
     assert db.get(ActionProposal, proposal.id).status == "PROPOSED"
+
+
+def _adk_payload(session, *, customer_id=AUTH_UID, escalation_id=None):
+    return SimpleNamespace(
+        room_name=f"room-{AUTH_UID}",
+        customer_id=customer_id,
+        reason="handoff",
+        transcript=[],
+        escalation_id=escalation_id,
+        support_session_id=session,
+    )
+
+
+@pytest.mark.parametrize("stale_session", ["adk-session-a", None], ids=["other_session", "legacy_null"])
+def test_stale_pending_row_from_an_earlier_session_is_superseded(
+    db, customer, stale_session
+):
+    # ADK rooms are per customer, so an earlier session can leave a PENDING row.
+    stale = Escalation(
+        room_name=f"room-{AUTH_UID}",
+        customer_id=AUTH_UID,
+        status="PENDING",
+        support_session_id=stale_session,
+    )
+    db.add(stale)
+    db.commit()
+    proposal = _proposal(db, customer, session="adk-session-b")
+
+    result = SupportService(db).escalate_session(_adk_payload("adk-session-b"))
+
+    db.expire_all()
+    assert result["escalation_id"] != stale.id
+    fresh = db.get(Escalation, result["escalation_id"])
+    assert fresh.status == "PENDING"
+    assert fresh.support_session_id == "adk-session-b"
+    assert fresh.proposal_id == proposal.id
+    assert db.get(Escalation, stale.id).status == "ABANDONED"
+    assert db.get(ActionProposal, proposal.id).invalidation_reason == ESCALATED_TO_HUMAN
+
+
+def test_lost_pending_room_race_reapplies_the_rule_and_closes_out_once(
+    db, customer, monkeypatch
+):
+    from sqlalchemy.exc import IntegrityError
+
+    from repositories.support import SupportRepository
+
+    proposal = _proposal(db, customer)
+    real_save = SupportRepository.save
+    raised = []
+
+    def save_losing_first_race(self, escalation):
+        if not raised and escalation.status == "PENDING":
+            raised.append(True)
+            raise IntegrityError("INSERT", {}, Exception("uq_support_escalations_pending_room"))
+        return real_save(self, escalation)
+
+    monkeypatch.setattr(SupportRepository, "save", save_losing_first_race)
+
+    grant = _handoff(db, customer)
+
+    db.expire_all()
+    assert raised == [True]
+    escalation = db.get(Escalation, uuid.UUID(grant.escalation_id))
+    assert escalation.proposal_id == proposal.id
+    assert db.get(ActionProposal, proposal.id).status == "INVALIDATED"
+    assert len(_events(db, "ACTION_PROPOSAL_INVALIDATED")) == 1
+
+
+def test_update_retries_a_failed_close_out_for_the_same_session(db, customer, monkeypatch):
+    proposal = _proposal(db, customer)
+    service = SupportService(db)
+    with monkeypatch.context() as failing:
+        failing.setattr(
+            ActionProposalService,
+            "close_out_for_escalation",
+            lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("down")),
+        )
+        created = service.escalate_session(_adk_payload(SESSION))
+    escalation_id = created["escalation_id"]
+    assert db.get(Escalation, escalation_id).proposal_handoff == {
+        "disposition": "CLOSEOUT_FAILED"
+    }
+
+    service.escalate_session(_adk_payload("another-session", escalation_id=escalation_id))
+    db.expire_all()
+    assert db.get(ActionProposal, proposal.id).status == "PROPOSED"
+
+    service.escalate_session(_adk_payload(SESSION, escalation_id=escalation_id))
+
+    db.expire_all()
+    escalation = db.get(Escalation, escalation_id)
+    assert escalation.proposal_id == proposal.id
+    assert escalation.proposal_handoff["disposition"] == "INVALIDATED"
+    assert db.get(ActionProposal, proposal.id).invalidation_reason == ESCALATED_TO_HUMAN
+
+
+def test_same_customer_in_another_identity_form_reuses_the_pending_row(db, customer):
+    first = SupportService(db).escalate_session(_adk_payload(SESSION))
+
+    replay = SupportService(db).escalate_session(
+        _adk_payload(SESSION, customer_id=str(customer.id))
+    )
+
+    assert replay["escalation_id"] == first["escalation_id"]
+    assert db.query(Escalation).count() == 1

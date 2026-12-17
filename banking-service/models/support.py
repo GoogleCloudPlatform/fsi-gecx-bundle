@@ -43,6 +43,8 @@ class Escalation(Base):
     status = Column(String, default="PENDING")  # PENDING, ACCEPTED, COMPLETED, ABANDONED
     transcript = Column(JSON, nullable=True)     # Store conversation history
     assigned_to = Column(String, nullable=True)  # Email of the agent who accepted it
+    # Trusted voice-runtime support session that requested the handoff.
+    support_session_id = Column(String(255), nullable=True)
     # Proposal disposition recorded in the handoff transaction (staff-only view).
     proposal_id = Column(UUID(as_uuid=True), nullable=True)
     proposal_handoff = Column(JSON(none_as_null=True), nullable=True)
