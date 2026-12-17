@@ -32,3 +32,36 @@ export function remainingPlayoutSeconds(currentTime, nextPlayoutTime, activeSour
   if (activeSourceCount <= 0) return 0;
   return Math.max(0, nextPlayoutTime - currentTime);
 }
+
+export function persistAudioDeviceSelection(storageKey, deviceId) {
+  if (deviceId) {
+    localStorage.setItem(storageKey, deviceId);
+  } else {
+    localStorage.removeItem(storageKey);
+  }
+}
+
+export function microphoneConstraints(deviceId) {
+  return {
+    audio: {
+      ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+      channelCount: 1,
+      echoCancellation: true,
+      // Preserve speech energy through browser resampling. CES performs the
+      // negotiated stream's noise suppression; a second browser gate was
+      // clipping peaks and discarding short customer utterances.
+      noiseSuppression: false,
+      autoGainControl: false,
+    },
+  };
+}
+
+export function microphoneErrorMessage(error) {
+  if (error?.name === 'NotAllowedError') {
+    return 'Microphone permission denied. Enable microphone access in browser settings.';
+  }
+  if (error?.name === 'NotFoundError' || error?.name === 'OverconstrainedError') {
+    return 'The selected microphone is no longer available. Choose another audio input and try again.';
+  }
+  return 'Failed to access the selected microphone or establish the call connection.';
+}
