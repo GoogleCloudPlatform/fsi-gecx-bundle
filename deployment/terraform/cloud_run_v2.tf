@@ -584,9 +584,12 @@ resource "google_cloud_run_v2_service" "banking_ui" {
         name  = "VITE_ENABLE_AVATAR_MODALITY"
         value = tostring(var.enable_avatar_modality)
       }
-      env {
-        name  = "VITE_ENABLE_AGENT_ASSIST"
-        value = tostring(local.agent_assist_runtime_enabled)
+      dynamic "env" {
+        for_each = local.agent_assist_runtime_enabled ? [1] : []
+        content {
+          name  = "VITE_ENABLE_AGENT_ASSIST"
+          value = "true"
+        }
       }
       dynamic "env" {
         for_each = var.console_viewer_group_join_url != null ? [1] : []

@@ -27,10 +27,12 @@ from google.auth.transport.requests import AuthorizedSession
 
 from models.agent_assist import AgentAssistRuntimeConfig, AgentAssistScenarioConfig
 from utils.agent_assist_config import load_agent_assist_config_from_env
+from utils.companion_parser import dialogflow_api_host
 
 LOGGER: logging.Logger = logging.getLogger(__name__)
 DEFAULT_COMPANION_ID: str = "comp-fsi-fraud-assist"
 CLOUD_PLATFORM_SCOPE: str = "https://www.googleapis.com/auth/cloud-platform"
+SYNC_HTTP_TIMEOUT_SECONDS: float = 30.0
 
 
 class _HttpResponse(Protocol):
@@ -38,12 +40,6 @@ class _HttpResponse(Protocol):
     text: str
 
     def json(self) -> object: ...
-
-
-def dialogflow_api_host(location: str) -> str:
-    """Return the regional or global Dialogflow API hostname."""
-    cleaned: str = location.strip().lower()
-    return "dialogflow.googleapis.com" if not cleaned or cleaned == "global" else f"{cleaned}-dialogflow.googleapis.com"
 
 
 def build_companion_agent_payload(
@@ -58,7 +54,8 @@ def build_companion_agent_payload(
         }
         for rule in scenario.guidance_instructions
     ]
-    payload: dict[str, object] = {
+    cleaned_tool: str = datastore_tool_resource.strip()
+    return {
         "displayName": scenario.companion_display_name,
         "description": scenario.overarching_guidance,
         "skillConfigs": [
@@ -70,11 +67,8 @@ def build_companion_agent_payload(
                 },
             }
         ],
+        "cesToolSpecs": [{"cesTool": cleaned_tool}] if cleaned_tool else [],
     }
-    cleaned_tool: str = datastore_tool_resource.strip()
-    if cleaned_tool:
-        payload["cesToolSpecs"] = [{"cesTool": cleaned_tool}]
-    return payload
 
 
 def build_conversation_profile_payload(
@@ -100,7 +94,7 @@ def _raise_for_http_error(action: str, response: _HttpResponse) -> None:
 def _extract_resource_name(response: _HttpResponse, fallback: str) -> str:
     data: object = response.json()
     if isinstance(data, dict) and "name" in data and isinstance(data["name"], str):
-        return data["name"]
+        return data["name"].strip()
     return fallback
 
 
@@ -111,20 +105,29 @@ def sync_dialogflow_companion(
     parent: str = f"projects/{project_id}/locations/{location}"
     resource_name: str = f"{parent}/companionAgents/{companion_id}"
     headers: dict[str, str] = {"x-goog-user-project": project_id}
-    get_resp: _HttpResponse = session.get(f"{base_url}/{resource_name}", headers=headers)
+    get_resp: _HttpResponse = session.get(
+        f"{base_url}/{resource_name}",
+        headers=headers,
+        timeout=SYNC_HTTP_TIMEOUT_SECONDS,
+    )
     if get_resp.status_code == 404:
         create_resp: _HttpResponse = session.post(
             f"{base_url}/{parent}/companionAgents",
             params={"companionAgentId": companion_id},
             headers=headers,
             json=payload,
+            timeout=SYNC_HTTP_TIMEOUT_SECONDS,
         )
         _raise_for_http_error("create companionAgent", create_resp)
         return _extract_resource_name(create_resp, resource_name)
     _raise_for_http_error("get companionAgent", get_resp)
-    mask_fields: str = "displayName,description,skillConfigs,cesToolSpecs" if "cesToolSpecs" in payload else "displayName,description,skillConfigs"
+    mask_fields: str = "displayName,description,skillConfigs,cesToolSpecs"
     patch_resp: _HttpResponse = session.patch(
-        f"{base_url}/{resource_name}", params={"updateMask": mask_fields}, headers=headers, json=payload
+        f"{base_url}/{resource_name}",
+        params={"updateMask": mask_fields},
+        headers=headers,
+        json=payload,
+        timeout=SYNC_HTTP_TIMEOUT_SECONDS,
     )
     _raise_for_http_error("patch companionAgent", patch_resp)
     return _extract_resource_name(patch_resp, resource_name)
@@ -137,7 +140,10 @@ def _find_profile_by_display_name(
     while True:
         params: dict[str, str] = {"pageToken": page_token} if page_token else {}
         list_resp: _HttpResponse = session.get(
-            f"{base_url}/{parent}/conversationProfiles", params=params, headers=headers
+            f"{base_url}/{parent}/conversationProfiles",
+            params=params,
+            headers=headers,
+            timeout=SYNC_HTTP_TIMEOUT_SECONDS,
         )
         _raise_for_http_error("list conversationProfiles", list_resp)
         list_data: object = list_resp.json()
@@ -162,7 +168,11 @@ def sync_conversation_profile(
     headers: dict[str, str] = {"x-goog-user-project": project_id}
     target_name: str = profile_name.strip()
     if target_name:
-        get_resp: _HttpResponse = session.get(f"{base_url}/{target_name}", headers=headers)
+        get_resp: _HttpResponse = session.get(
+            f"{base_url}/{target_name}",
+            headers=headers,
+            timeout=SYNC_HTTP_TIMEOUT_SECONDS,
+        )
         if get_resp.status_code == 404:
             target_name = ""
         else:
@@ -174,13 +184,25 @@ def sync_conversation_profile(
     if target_name:
         update_mask: str = "displayName,languageCode,notificationConfig,newMessageEventNotificationConfig,humanAgentAssistantConfig"
         patch_resp: _HttpResponse = session.patch(
-            f"{base_url}/{target_name}", params={"updateMask": update_mask}, headers=headers, json=payload
+            f"{base_url}/{target_name}",
+            params={"updateMask": update_mask},
+            headers=headers,
+            json=payload,
+            timeout=SYNC_HTTP_TIMEOUT_SECONDS,
         )
         _raise_for_http_error("patch conversationProfile", patch_resp)
         return _extract_resource_name(patch_resp, target_name)
-    create_resp: _HttpResponse = session.post(f"{base_url}/{parent}/conversationProfiles", headers=headers, json=payload)
+    create_resp: _HttpResponse = session.post(
+        f"{base_url}/{parent}/conversationProfiles",
+        headers=headers,
+        json=payload,
+        timeout=SYNC_HTTP_TIMEOUT_SECONDS,
+    )
     _raise_for_http_error("create conversationProfile", create_resp)
-    return str(create_resp.json()["name"])
+    created_name: str = _extract_resource_name(create_resp, "")
+    if not created_name:
+        raise RuntimeError("Dialogflow API create conversationProfile returned empty name")
+    return created_name
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:

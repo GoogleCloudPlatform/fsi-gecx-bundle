@@ -37,8 +37,18 @@ class AgentAssistScenarioConfig(BaseModel):
 
     companion_display_name: str
     conversation_profile_display_name: str
+    source_of_truth_reference: str
     overarching_guidance: str
     guidance_instructions: list[GuidanceInstructionRule]
+
+
+class CompanionUpstreamError(RuntimeError):
+    """Typed upstream Dialogflow or Pub/Sub error without leaking raw response bodies."""
+
+    def __init__(self, action: str, status_code: int) -> None:
+        self.action: str = action
+        self.status_code: int = status_code
+        super().__init__(f"Agent Assist {action} failed ({status_code})")
 
 
 class AgentAssistEnvConfig(BaseModel):
@@ -110,10 +120,10 @@ class AgentAssistStartRequest(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    escalation_id: str = ""
-    customer_id: str
-    reason: str = ""
-    transcript: list[dict[str, str]] = Field(default_factory=list)
+    escalation_id: str = Field(default="", max_length=64)
+    customer_id: str = Field(min_length=1, max_length=128)
+    reason: str = Field(default="", max_length=256)
+    transcript: list[dict[str, str]] = Field(default_factory=list, max_length=100)
 
 
 class AgentAssistUtteranceRequest(BaseModel):
@@ -121,10 +131,12 @@ class AgentAssistUtteranceRequest(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    conversation_name: str
-    participant_name: str
-    participant_role: str
-    text: str
+    conversation_name: str = Field(min_length=1, max_length=256)
+    participant_name: str = Field(min_length=1, max_length=320)
+    participant_role: str = Field(min_length=1, max_length=32)
+    text: str = Field(min_length=1, max_length=2000)
+    end_user_participant: str = Field(default="", max_length=320)
+    human_agent_participant: str = Field(default="", max_length=320)
 
 
 class AgentAssistPollRequest(BaseModel):
@@ -132,9 +144,9 @@ class AgentAssistPollRequest(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    conversation_name: str
-    end_user_participant: str
-    human_agent_participant: str
+    conversation_name: str = Field(min_length=1, max_length=256)
+    end_user_participant: str = Field(min_length=1, max_length=320)
+    human_agent_participant: str = Field(min_length=1, max_length=320)
 
 
 class AgentAssistCompleteRequest(BaseModel):
@@ -142,7 +154,7 @@ class AgentAssistCompleteRequest(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    conversation_name: str
+    conversation_name: str = Field(min_length=1, max_length=256)
 
 
 class AgentAssistCompleteResponse(BaseModel):

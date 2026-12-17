@@ -58,26 +58,11 @@ def _valid_scenario_payload() -> dict[str, object]:
     return {
         "companion_display_name": "Nova Horizon Fraud Specialist Copilot",
         "conversation_profile_display_name": "Nova Horizon Fraud Agent Assist Profile",
+        "source_of_truth_reference": "banking-service/config/action_definitions/fraud-triage.v2.json",
         "overarching_guidance": "Guide fraud specialists through KYC and Reg E disclosures.",
         "guidance_instructions": [
-            {
-                "display_name": "Warm Handoff & KYC Verification SOP",
-                "condition": "Call begins after CX Agent Studio handoff",
-                "actions": [
-                    "Acknowledge Act 1 context so the customer does not repeat details.",
-                    "Verify customer identity before mutating card state.",
-                ],
-                "suggested_action_key": "",
-            },
-            {
-                "display_name": "Reg E Disclosure & Card Freeze SOP",
-                "condition": "Customer confirms unauthorized charges",
-                "actions": [
-                    "Deliver Regulation E (12 CFR Part 1005) zero-liability disclosure.",
-                    "Freeze the compromised card after explicit customer consent.",
-                ],
-                "suggested_action_key": "freeze_card",
-            },
+            {"display_name": "Warm Handoff & KYC Verification SOP", "condition": "Call begins after CX Agent Studio handoff", "actions": ["Acknowledge Act 1 context so the customer does not repeat details.", "Verify customer identity before mutating card state."], "suggested_action_key": ""},
+            {"display_name": "Reg E Disclosure & Card Freeze SOP", "condition": "Customer confirms unauthorized charges", "actions": ["Deliver Regulation E (12 CFR Part 1005) zero-liability disclosure.", "Freeze the compromised card after explicit customer consent."], "suggested_action_key": "freeze_card"},
         ],
     }
 
@@ -227,6 +212,9 @@ def test_checked_in_fraud_escalation_scenario_is_valid_and_nova_branded() -> Non
     assert "12 CFR Part 1005" in full_text
     assert "Cymbal" not in full_text
     assert len(cfg.scenario.guidance_instructions) >= 3
+    assert cfg.scenario.source_of_truth_reference == (
+        "banking-service/config/action_definitions/fraud-triage.v2.json"
+    )
 
 
 # Covers: Stage1-SyncPayload-GuidanceOnly
@@ -241,6 +229,7 @@ def test_sync_script_builds_guidance_only_companion_payload() -> None:
     scenario = AgentAssistScenarioConfig(
         companion_display_name="Nova Horizon Fraud Specialist Copilot",
         conversation_profile_display_name="Nova Horizon Fraud Agent Assist Profile",
+        source_of_truth_reference="banking-service/config/action_definitions/fraud-triage.v2.json",
         overarching_guidance="Guide specialists through KYC and Reg E disclosures.",
         guidance_instructions=[
             GuidanceInstructionRule(
@@ -255,7 +244,7 @@ def test_sync_script_builds_guidance_only_companion_payload() -> None:
     payload: dict[str, object] = sync_mod.build_companion_agent_payload(scenario, "")
     assert payload["displayName"] == "Nova Horizon Fraud Specialist Copilot"
     assert "toolsetTools" not in payload
-    assert "cesToolSpecs" not in payload
+    assert payload["cesToolSpecs"] == []
 
     ds_resource: str = (
         "projects/demo-bank-project/locations/us/apps/app-1/tools/credit_knowledge_ds"

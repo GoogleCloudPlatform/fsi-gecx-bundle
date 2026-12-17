@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import re
 from typing import Annotated
 
@@ -32,6 +31,7 @@ from models.agent_assist import (
     AgentAssistStatusResponse,
     AgentAssistUtteranceRequest,
     CompanionProactiveState,
+    CompanionUpstreamError,
     ConversationTurn,
 )
 from models.authentication import ValidatedToken
@@ -41,17 +41,14 @@ from repositories.credit_card import CreditCardRepository
 from repositories.support import SupportRepository
 from services.companion_client import (
     DialogflowCompanionClient,
+    build_companion_client,
     build_crm_context_summary,
     normalize_act1_transcript_for_backfill,
     validate_dialogflow_resource_name,
 )
-from utils.agent_assist_config import (
-    is_agent_assist_enabled_from_env,
-    load_agent_assist_config_from_env,
-)
-from utils.auth import get_current_user, has_admin_access
+from utils.agent_assist_config import is_agent_assist_enabled_from_env, load_agent_assist_config_from_env
+from utils.auth import require_support_staff
 from utils.database import get_db
-from utils.env import is_running_locally
 
 router: APIRouter = APIRouter(prefix="/agent-assist", tags=["Agent Assist"])
 
@@ -59,16 +56,16 @@ _UUID_RE: re.Pattern[str] = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
 _ALLOWED_PARTICIPANT_ROLES: frozenset[str] = frozenset({"END_USER", "HUMAN_AGENT"})
+_MAX_TURN_TEXT_CHARS: int = 1000
 
 
-def _require_supervisor(user: ValidatedToken) -> None:
-    if not (has_admin_access(user) or is_running_locally()):
-        raise HTTPException(
-            status_code=403, detail="Supervisor access is required for Agent Assist."
-        )
+def get_agent_assist_enabled() -> bool:
+    """Return whether Agent Assist is enabled from environment settings."""
+    return is_agent_assist_enabled_from_env()
 
 
-def _load_enabled_runtime_config() -> AgentAssistRuntimeConfig:
+def get_enabled_runtime_config() -> AgentAssistRuntimeConfig:
+    """Load and validate Agent Assist runtime configuration when enabled."""
     if not is_agent_assist_enabled_from_env():
         raise HTTPException(status_code=503, detail="Agent Assist is disabled.")
     try:
@@ -77,11 +74,23 @@ def _load_enabled_runtime_config() -> AgentAssistRuntimeConfig:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
-def _validate_resource(
-    resource_name: str, config: AgentAssistRuntimeConfig, resource_type: str
-) -> str:
+def get_companion_client(
+    config: Annotated[AgentAssistRuntimeConfig, Depends(get_enabled_runtime_config)],
+) -> DialogflowCompanionClient:
+    """Construct a DialogflowCompanionClient for the active runtime configuration."""
+    return build_companion_client(config)
+
+
+def _upstream_http_exception(exc: CompanionUpstreamError) -> HTTPException:
+    status_code: int = 503 if exc.status_code in (429, 503, 504) else 502
+    return HTTPException(status_code=status_code, detail=f"Agent Assist upstream request failed during {exc.action}.")
+
+
+def _validate_resource(resource_name: str, config: AgentAssistRuntimeConfig, resource_type: str) -> str:
     try:
-        return validate_dialogflow_resource_name(resource_name, config.env.project_id, config.env.dialogflow_location, resource_type)
+        return validate_dialogflow_resource_name(
+            resource_name, config.env.project_id, config.env.dialogflow_location, resource_type
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -93,14 +102,30 @@ def _validate_participant(participant_name: str, conversation_name: str, config:
     return validated
 
 
+def _lookup_user(db: Session, customer_id: str) -> User | None:
+    accounts_repo: AccountsRepository = AccountsRepository(db)
+    return (
+        accounts_repo.get_user_by_id(customer_id)
+        if _UUID_RE.fullmatch(customer_id)
+        else accounts_repo.get_user_by_auth_provider_uid(customer_id)
+    )
+
+
+def _escalation_belongs_to_customer(db: Session, escalation_customer_id: str, customer_id: str) -> bool:
+    if escalation_customer_id == customer_id:
+        return True
+    user: User | None = _lookup_user(db, customer_id)
+    if user is None:
+        return False
+    owned_ids: set[str] = {str(user.id)}
+    if user.auth_provider_uid:
+        owned_ids.add(str(user.auth_provider_uid))
+    return escalation_customer_id in owned_ids
+
+
 def _lookup_customer_crm_summary(db: Session, customer_id: str, reason: str) -> str:
     cleaned_id: str = customer_id.strip()
-    accounts_repo: AccountsRepository = AccountsRepository(db)
-    user: User | None = (
-        accounts_repo.get_user_by_id(cleaned_id)
-        if _UUID_RE.fullmatch(cleaned_id)
-        else accounts_repo.get_user_by_auth_provider_uid(cleaned_id)
-    )
+    user: User | None = _lookup_user(db, cleaned_id)
     full_name: str = f"{user.first_name or ''} {user.last_name or ''}".strip() if user else ""
     card_pair = CreditCardRepository(db).get_active_card_for_customer(cleaned_id)
     last_four: str = card_pair[0].last_four if card_pair is not None else ""
@@ -108,57 +133,69 @@ def _lookup_customer_crm_summary(db: Session, customer_id: str, reason: str) -> 
     return build_crm_context_summary(cleaned_id, full_name, last_four, status, reason)
 
 
-def _resolve_transcript_turns(
-    db: Session, payload: AgentAssistStartRequest
-) -> list[ConversationTurn]:
-    raw_turns: list[dict[str, str]] = list(payload.transcript)
+def _cap_turn_texts(raw_turns: list[dict[str, str]]) -> list[dict[str, str]]:
+    return [
+        {str(k): (str(v)[:_MAX_TURN_TEXT_CHARS] if k == "text" else str(v)) for k, v in item.items()}
+        for item in raw_turns
+    ]
+
+
+def _resolve_transcript_turns(db: Session, payload: AgentAssistStartRequest, customer_id: str) -> list[ConversationTurn]:
+    raw_turns: list[dict[str, str]] = _cap_turn_texts(list(payload.transcript))
     esc_id: str = payload.escalation_id.strip()
-    if not raw_turns and esc_id and _UUID_RE.fullmatch(esc_id):
+    if esc_id:
+        if not _UUID_RE.fullmatch(esc_id):
+            raise HTTPException(status_code=400, detail="escalation_id must be a valid UUID.")
         escalation = SupportRepository(db).get_by_id(esc_id)
-        if escalation is not None and isinstance(escalation.transcript, list):
-            raw_turns = [
-                {str(k): str(v) for k, v in item.items()}
-                for item in escalation.transcript
-                if isinstance(item, dict)
-            ]
+        if escalation is not None:
+            if not _escalation_belongs_to_customer(db, escalation.customer_id, customer_id):
+                raise HTTPException(status_code=400, detail="escalation_id does not belong to customer_id.")
+            if not raw_turns and isinstance(escalation.transcript, list):
+                raw_turns = _cap_turn_texts(
+                    [{str(k): str(v) for k, v in item.items()} for item in escalation.transcript if isinstance(item, dict)]
+                )
     return normalize_act1_transcript_for_backfill(raw_turns)
 
 
 @router.get("/status", response_model=AgentAssistStatusResponse)
 def get_agent_assist_status(
-    user: Annotated[ValidatedToken, Depends(get_current_user)],
+    user: Annotated[ValidatedToken, Depends(require_support_staff)],
+    enabled: Annotated[bool, Depends(get_agent_assist_enabled)],
 ) -> AgentAssistStatusResponse:
     """Return whether Agent Assist Companion Agent integration is enabled."""
-    _require_supervisor(user)
-    return AgentAssistStatusResponse(enabled=is_agent_assist_enabled_from_env())
+    del user
+    return AgentAssistStatusResponse(enabled=enabled)
 
 
 @router.post("/sessions/start", response_model=CompanionProactiveState)
-async def start_agent_assist_session(
+def start_agent_assist_session(
     payload: AgentAssistStartRequest,
-    user: Annotated[ValidatedToken, Depends(get_current_user)],
+    user: Annotated[ValidatedToken, Depends(require_support_staff)],
     db: Annotated[Session, Depends(get_db)],
+    client: Annotated[DialogflowCompanionClient, Depends(get_companion_client)],
 ) -> CompanionProactiveState:
     """Create a Dialogflow conversation, ingest CRM and Act 1 context, and return state."""
-    _require_supervisor(user)
-    config: AgentAssistRuntimeConfig = _load_enabled_runtime_config()
+    del user
     customer_id: str = payload.customer_id.strip()
     if not customer_id:
         raise HTTPException(status_code=400, detail="customer_id must not be empty.")
+    prior_turns: list[ConversationTurn] = _resolve_transcript_turns(db, payload, customer_id)
     crm_summary: str = _lookup_customer_crm_summary(db, customer_id, payload.reason)
-    prior_turns: list[ConversationTurn] = _resolve_transcript_turns(db, payload)
-    client: DialogflowCompanionClient = DialogflowCompanionClient(config)
-    return await asyncio.to_thread(client.start_conversation, customer_id, crm_summary, prior_turns)
+    try:
+        return client.start_conversation(customer_id, crm_summary, prior_turns)
+    except CompanionUpstreamError as exc:
+        raise _upstream_http_exception(exc) from exc
 
 
 @router.post("/sessions/utterance", response_model=CompanionProactiveState)
-async def send_agent_assist_utterance(
+def send_agent_assist_utterance(
     payload: AgentAssistUtteranceRequest,
-    user: Annotated[ValidatedToken, Depends(get_current_user)],
+    user: Annotated[ValidatedToken, Depends(require_support_staff)],
+    config: Annotated[AgentAssistRuntimeConfig, Depends(get_enabled_runtime_config)],
+    client: Annotated[DialogflowCompanionClient, Depends(get_companion_client)],
 ) -> CompanionProactiveState:
-    """Send one live utterance to Dialogflow analyzeContent and poll Pub/Sub events."""
-    _require_supervisor(user)
-    config: AgentAssistRuntimeConfig = _load_enabled_runtime_config()
+    """Send one live utterance to Dialogflow and return merge-safe participant state."""
+    del user
     conv_name: str = _validate_resource(payload.conversation_name, config, "conversation")
     part_name: str = _validate_participant(payload.participant_name, conv_name, config)
     role: str = payload.participant_role.strip()
@@ -167,12 +204,18 @@ async def send_agent_assist_utterance(
     text: str = payload.text.strip()
     if not text:
         raise HTTPException(status_code=400, detail="text must not be empty.")
-    client: DialogflowCompanionClient = DialogflowCompanionClient(config)
-    cards, reply, msg_ids = await asyncio.to_thread(client.send_participant_message, conv_name, role, part_name, text)
+    raw_eu: str = payload.end_user_participant.strip()
+    raw_ha: str = payload.human_agent_participant.strip()
+    eu_part: str = _validate_participant(raw_eu, conv_name, config) if raw_eu else (part_name if role == "END_USER" else "")
+    ha_part: str = _validate_participant(raw_ha, conv_name, config) if raw_ha else (part_name if role == "HUMAN_AGENT" else "")
+    try:
+        cards, reply, msg_ids = client.send_participant_message(conv_name, role, part_name, text)
+    except CompanionUpstreamError as exc:
+        raise _upstream_http_exception(exc) from exc
     return CompanionProactiveState(
         conversation_name=conv_name,
-        end_user_participant=part_name if role == "END_USER" else "",
-        human_agent_participant=part_name if role == "HUMAN_AGENT" else "",
+        end_user_participant=eu_part,
+        human_agent_participant=ha_part,
         guidance_cards=cards,
         suggested_reply=reply,
         pubsub_message_ids=msg_ids,
@@ -180,18 +223,21 @@ async def send_agent_assist_utterance(
 
 
 @router.post("/sessions/poll", response_model=CompanionProactiveState)
-async def poll_agent_assist_session(
+def poll_agent_assist_session(
     payload: AgentAssistPollRequest,
-    user: Annotated[ValidatedToken, Depends(get_current_user)],
+    user: Annotated[ValidatedToken, Depends(require_support_staff)],
+    config: Annotated[AgentAssistRuntimeConfig, Depends(get_enabled_runtime_config)],
+    client: Annotated[DialogflowCompanionClient, Depends(get_companion_client)],
 ) -> CompanionProactiveState:
     """Poll Pub/Sub for asynchronous Companion Agent guidance for one conversation."""
-    _require_supervisor(user)
-    config: AgentAssistRuntimeConfig = _load_enabled_runtime_config()
+    del user
     conv_name: str = _validate_resource(payload.conversation_name, config, "conversation")
     end_user: str = _validate_participant(payload.end_user_participant, conv_name, config)
     human_agent: str = _validate_participant(payload.human_agent_participant, conv_name, config)
-    client: DialogflowCompanionClient = DialogflowCompanionClient(config)
-    cards, reply, msg_ids = await asyncio.to_thread(client.poll_pubsub_events, conv_name)
+    try:
+        cards, reply, msg_ids = client.poll_pubsub_events(conv_name)
+    except CompanionUpstreamError as exc:
+        raise _upstream_http_exception(exc) from exc
     return CompanionProactiveState(
         conversation_name=conv_name,
         end_user_participant=end_user,
@@ -203,14 +249,17 @@ async def poll_agent_assist_session(
 
 
 @router.post("/sessions/complete", response_model=AgentAssistCompleteResponse)
-async def complete_agent_assist_session(
+def complete_agent_assist_session(
     payload: AgentAssistCompleteRequest,
-    user: Annotated[ValidatedToken, Depends(get_current_user)],
+    user: Annotated[ValidatedToken, Depends(require_support_staff)],
+    config: Annotated[AgentAssistRuntimeConfig, Depends(get_enabled_runtime_config)],
+    client: Annotated[DialogflowCompanionClient, Depends(get_companion_client)],
 ) -> AgentAssistCompleteResponse:
     """Complete a Dialogflow Companion Agent conversation."""
-    _require_supervisor(user)
-    config: AgentAssistRuntimeConfig = _load_enabled_runtime_config()
+    del user
     conv_name: str = _validate_resource(payload.conversation_name, config, "conversation")
-    client: DialogflowCompanionClient = DialogflowCompanionClient(config)
-    status: str = await asyncio.to_thread(client.complete_conversation, conv_name)
+    try:
+        status: str = client.complete_conversation(conv_name)
+    except CompanionUpstreamError as exc:
+        raise _upstream_http_exception(exc) from exc
     return AgentAssistCompleteResponse(conversation_name=conv_name, status=status)

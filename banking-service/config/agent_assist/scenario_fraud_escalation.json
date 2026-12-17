@@ -1,6 +1,7 @@
 {
   "companion_display_name": "Nova Horizon Fraud Specialist Copilot",
   "conversation_profile_display_name": "Nova Horizon Fraud Escalation Agent Assist Profile",
+  "source_of_truth_reference": "banking-service/config/action_definitions/fraud-triage.v2.json",
   "overarching_guidance": "Assist Nova Horizon Bank fraud specialists during escalated voice calls with seamless Act 1-to-Act 2 continuity, Co-Browsing Highlight coordination, Regulation E (12 CFR Part 1005) disclosures, and explicit customer consent before card, fee, or credit-limit actions.",
   "guidance_instructions": [
     {

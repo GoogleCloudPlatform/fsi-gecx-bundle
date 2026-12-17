@@ -267,3 +267,18 @@ def test_partition_pubsub_entries_splits_matched_other_and_malformed() -> None:
     assert ack_ids == ["ack-match", "ack-bad-b64", "ack-bad-json", "ack-no-msg", "ack-no-conv", "ack-trail-nbsp", "ack-unicode"]
     assert nack_ids == ["ack-other"]
     assert [m[0] for m in matched] == ["m-1", "m-8"]
+
+
+# Covers: PR334-SF6-DecodePubSubEntry
+def test_decode_pubsub_entry_handles_match_other_and_malformed() -> None:
+    import base64
+    import json
+    from utils.companion_parser import decode_pubsub_entry
+
+    target: str = "projects/p/locations/global/conversations/c-target"
+    other: str = "projects/p/locations/global/conversations/c-other"
+    ok_b64: str = base64.b64encode(json.dumps({"conversation": target, "k": "v"}).encode("utf-8")).decode("ascii")
+    other_b64: str = base64.b64encode(json.dumps({"conversation": other}).encode("utf-8")).decode("ascii")
+    assert decode_pubsub_entry({"ackId": "a1", "message": {"messageId": "m1", "data": ok_b64}}, target) == ("a1", "m1", {"conversation": target, "k": "v"})
+    assert decode_pubsub_entry({"ackId": "a2", "message": {"messageId": "m2", "data": other_b64}}, target) is None
+    assert decode_pubsub_entry({"ackId": "a3", "message": {"messageId": "m3", "data": "!!!"}}, target) is None
