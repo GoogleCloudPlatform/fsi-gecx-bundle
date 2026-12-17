@@ -26,9 +26,9 @@ from utils.gcp import get_project_id
 from utils.log_safety import stable_log_reference
 from services.ces_session_bootstrap import build_ces_session_bootstrap
 from services.voice_bidi_handoff import (
-    build_handoff_failure_events,
+    build_handoff_failure_events, emit_terminal_voice_event,
     empty_end_session_signal,
-    resolve_terminal_voice_event,
+    provision_gecx_handoff,
 )
 from services.voice_diagnostics import ces_diagnostics
 from services.voice_language import ces_language_event
@@ -546,8 +546,8 @@ class VoiceBidiSession:
 
                         if provider_end_received.is_set() and turn_completed:
                             terminal_attempted = True
-                            await self.gecx_to_client_queue.put(await resolve_terminal_voice_event(end_signal, self.customer_id, self.session_id, app_id, list(act1_transcript)))
                             session_end_forwarded = True
+                            await emit_terminal_voice_event(self.gecx_to_client_queue, end_signal, self.customer_id, self.session_id, app_id, list(act1_transcript), provision_gecx_handoff)
                             break
                         if "goAway" in response or "go_away" in response:
                             transport_stats["provider_end_signal"] = "go_away"
@@ -558,8 +558,8 @@ class VoiceBidiSession:
                             break
                     if provider_end_received.is_set() and not terminal_attempted:
                         terminal_attempted = True
-                        await self.gecx_to_client_queue.put(await resolve_terminal_voice_event(end_signal, self.customer_id, self.session_id, app_id, list(act1_transcript)))
                         session_end_forwarded = True
+                        await emit_terminal_voice_event(self.gecx_to_client_queue, end_signal, self.customer_id, self.session_id, app_id, list(act1_transcript), provision_gecx_handoff)
                 except Exception as ex:
                     logger.error(f"Error in read_from_gecx: {ex}")
                     if provider_end_received.is_set() and not session_end_forwarded:

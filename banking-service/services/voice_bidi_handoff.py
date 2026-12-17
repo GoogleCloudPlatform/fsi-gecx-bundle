@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 
 from sqlalchemy.orm import Session
 
@@ -28,12 +29,17 @@ from utils.ces_escalation_parser import (
 )
 from utils.database import SessionLocal
 
+ProvisionerFn = Callable[[str, str, str, list[dict[str, str]]], GecxHandoffRoomGrant]
+
 __all__ = [
+    "ProvisionerFn",
     "build_handoff_failure_events",
+    "emit_terminal_voice_event",
     "empty_end_session_signal",
     "mint_gecx_handoff_token",
     "provision_gecx_handoff",
     "resolve_terminal_voice_event",
+    "resolve_terminal_voice_event_with_provisioner",
 ]
 
 
@@ -76,6 +82,27 @@ def provision_gecx_handoff(
         db.close()
 
 
+async def resolve_terminal_voice_event_with_provisioner(
+    signal: CesEndSessionSignal,
+    customer_id: str,
+    session_id: str,
+    app_id: str,
+    transcript: list[dict[str, str]],
+    provisioner: ProvisionerFn,
+) -> dict[str, str]:
+    """Provision a LiveKit handoff grant via provisioner if escalated and build terminal event."""
+    handoff: GecxHandoffRoomGrant | None = None
+    if signal.session_escalated:
+        handoff = await asyncio.to_thread(
+            provisioner,
+            customer_id,
+            session_id,
+            signal.reason,
+            transcript,
+        )
+    return build_voice_terminal_event(signal, session_id, app_id, handoff)
+
+
 async def resolve_terminal_voice_event(
     signal: CesEndSessionSignal,
     customer_id: str,
@@ -84,13 +111,27 @@ async def resolve_terminal_voice_event(
     transcript: list[dict[str, str]],
 ) -> dict[str, str]:
     """Provision a LiveKit handoff grant if escalated and build the terminal event."""
-    handoff: GecxHandoffRoomGrant | None = None
-    if signal.session_escalated:
-        handoff = await asyncio.to_thread(
-            provision_gecx_handoff,
-            customer_id,
-            session_id,
-            signal.reason,
-            transcript,
+    return await resolve_terminal_voice_event_with_provisioner(
+        signal, customer_id, session_id, app_id, transcript, provision_gecx_handoff
+    )
+
+
+async def emit_terminal_voice_event(
+    queue: asyncio.Queue[dict[str, str]],
+    signal: CesEndSessionSignal,
+    customer_id: str,
+    session_id: str,
+    app_id: str,
+    transcript: list[dict[str, str]],
+    provisioner: ProvisionerFn,
+) -> None:
+    """Resolve and enqueue the terminal voice event, emitting failure frames before re-raising."""
+    try:
+        event: dict[str, str] = await resolve_terminal_voice_event_with_provisioner(
+            signal, customer_id, session_id, app_id, transcript, provisioner
         )
-    return build_voice_terminal_event(signal, session_id, app_id, handoff)
+    except Exception:
+        for failure_event in build_handoff_failure_events():
+            await queue.put(failure_event)
+        raise
+    await queue.put(event)

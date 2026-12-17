@@ -16,6 +16,34 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+
+_DEFAULT_FALLBACK_TRANSFER: str = (
+    "I am transferring you to a human support specialist right now."
+)
+_FALLBACK_TRANSFER_BY_LOCALE: dict[str, str] = {
+    "en-US": _DEFAULT_FALLBACK_TRANSFER,
+    "es-MX": "Le estoy transfiriendo con un especialista de soporte humano en este momento.",
+    "es-ES": "Le estoy transfiriendo con un especialista de soporte humano en este momento.",
+    "es-US": "Le estoy transfiriendo con un especialista de soporte humano en este momento.",
+    "fr-CA": "Je vous transfère vers un spécialiste du support humain dès maintenant.",
+    "fr-FR": "Je vous transfère vers un spécialiste du support humain dès maintenant.",
+    "de-DE": "Ich verbinde Sie jetzt mit einer menschlichen Support-Fachkraft.",
+    "pt-BR": "Estou transferindo você para um especialista de suporte humano agora mesmo.",
+    "it-IT": "La sto trasferendo a uno specialista del supporto umano in questo momento.",
+}
+
+
+def _resolve_fallback_transfer_text(callback_context: object) -> str:
+    variables: object = getattr(callback_context, "variables", None)
+    raw_locale: object = (
+        variables.get("runtime_language_code")
+        if isinstance(variables, Mapping)
+        else None
+    )
+    locale: str = raw_locale.strip() if isinstance(raw_locale, str) else ""
+    return _FALLBACK_TRANSFER_BY_LOCALE.get(locale, _DEFAULT_FALLBACK_TRANSFER)
+
 
 def after_model_callback(
     callback_context: object, llm_response: object
@@ -25,7 +53,7 @@ def after_model_callback(
     if content is None:
         return None
     raw_parts: object = getattr(content, "parts", None)
-    if not isinstance(raw_parts, list):
+    if not isinstance(raw_parts, Sequence) or isinstance(raw_parts, (str, bytes)):
         return None
 
     parts: list[object] = list(raw_parts)
@@ -39,7 +67,7 @@ def after_model_callback(
         parts.insert(
             0,
             Part.from_text(  # noqa: F821
-                text="I am transferring you to a human fraud specialist right now."
+                text=_resolve_fallback_transfer_text(callback_context)
             ),
         )
         modified = True

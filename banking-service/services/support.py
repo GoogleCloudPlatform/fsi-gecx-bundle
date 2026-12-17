@@ -25,8 +25,11 @@ from models.support import Escalation
 from repositories.accounts import AccountsRepository
 from repositories.support import SupportRepository
 from utils.ces_escalation_parser import (
+    DEFAULT_ESCALATION_REASON,
     build_gecx_handoff_room_name,
     mint_gecx_handoff_token,
+    sanitize_act1_transcript,
+    sanitize_escalation_reason,
 )
 from utils.log_safety import stable_log_reference
 
@@ -259,12 +262,14 @@ class SupportService:
                 room_name=room_name,
                 livekit_token=livekit_token,
             )
+        cleaned_reason: str = sanitize_escalation_reason(reason) or DEFAULT_ESCALATION_REASON
+        cleaned_transcript: list[dict[str, str]] = sanitize_act1_transcript(transcript)
         escalation: Escalation = Escalation(
             room_name=room_name,
             customer_id=customer_id,
-            reason=reason or "Customer requested specialist handoff",
+            reason=cleaned_reason,
             status="PENDING",
-            transcript=transcript,
+            transcript=cleaned_transcript,
         )
         try:
             self.repo.save(escalation)

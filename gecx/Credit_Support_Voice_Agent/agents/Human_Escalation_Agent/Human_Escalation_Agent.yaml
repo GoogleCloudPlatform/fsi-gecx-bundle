@@ -14,7 +14,7 @@
 
 name: e7d23a41-0f72-4d7a-8b89-9e85324d0811
 displayName: Human Escalation Agent
-description: Transfers the consultation to a human fraud specialist and invokes end_session with session_escalated.
+description: Transfers the consultation to a human support specialist only when the customer explicitly requests a human or the automated workflow cannot safely continue, and invokes end_session with session_escalated.
 modelSettings:
   model: gemini-3.1-flash-live
 instruction: agents/Human_Escalation_Agent/instruction.txt

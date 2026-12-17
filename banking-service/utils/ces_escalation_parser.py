@@ -18,12 +18,58 @@ from __future__ import annotations
 
 from datetime import timedelta
 import re
+import uuid
 
 from livekit import api as lk_api
 
 from models.ces_escalation import CesEndSessionSignal, GecxHandoffRoomGrant
 
-_NON_ROOM_CHAR_RE: re.Pattern[str] = re.compile(r"[^a-zA-Z0-9_-]")
+MAX_ESCALATION_REASON_LENGTH: int = 64
+DEFAULT_ESCALATION_REASON: str = "escalate_to_human"
+MAX_ACT1_TRANSCRIPT_TURNS: int = 60
+MAX_ACT1_TURN_CHARS: int = 500
+
+_CONTROL_CHAR_RE: re.Pattern[str] = re.compile(r"[\x00-\x1f\x7f]+")
+_GROUPED_CARD_RE: re.Pattern[str] = re.compile(r"(?<!\d)(?:\d{4}[\s-]){2,3}\d{4,7}(?!\d)")
+_PLAIN_CARD_RE: re.Pattern[str] = re.compile(r"(?<!\d)\d{12,19}(?!\d)")
+_SSN_RE: re.Pattern[str] = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
+_LABELED_SECRET_RE: re.Pattern[str] = re.compile(
+    r"(?i)\b(?:cvv|cvc|security\s+code|pin|ssn)\s*(?:is|:|#)?\s*\d{3,6}\b"
+)
+_LONG_DIGITS_RE: re.Pattern[str] = re.compile(r"(?<!\d)\d{5,}(?!\d)")
+_WHITESPACE_RE: re.Pattern[str] = re.compile(r"\s+")
+
+
+def _mask_sensitive_text(raw_text: str) -> str:
+    cleaned: str = _CONTROL_CHAR_RE.sub(" ", raw_text)
+    cleaned = _GROUPED_CARD_RE.sub("[REDACTED-NUMBER]", cleaned)
+    cleaned = _PLAIN_CARD_RE.sub("[REDACTED-NUMBER]", cleaned)
+    cleaned = _SSN_RE.sub("[REDACTED-SSN]", cleaned)
+    cleaned = _LABELED_SECRET_RE.sub("[REDACTED-SECRET]", cleaned)
+    cleaned = _LONG_DIGITS_RE.sub("[REDACTED-DIGITS]", cleaned)
+    return _WHITESPACE_RE.sub(" ", cleaned).strip()
+
+
+def sanitize_transcript_text(text: str) -> str:
+    """Mask sensitive numeric patterns and bound a single Act 1 transcript turn."""
+    return _mask_sensitive_text(text)[:MAX_ACT1_TURN_CHARS].strip()
+
+
+def sanitize_escalation_reason(raw_reason: str) -> str:
+    """Clean control characters, mask sensitive digits, and bound escalation reason."""
+    return _mask_sensitive_text(raw_reason)[:MAX_ESCALATION_REASON_LENGTH].strip()
+
+
+def sanitize_act1_transcript(turns: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Filter, mask, and retain the most recent Act 1 transcript turns."""
+    sanitized: list[dict[str, str]] = []
+    for turn in turns:
+        cleaned_text: str = sanitize_transcript_text(str(turn.get("text") or ""))
+        if not cleaned_text:
+            continue
+        cleaned_author: str = str(turn.get("author") or "").strip() or "user"
+        sanitized.append({"author": cleaned_author, "text": cleaned_text})
+    return sanitized[-MAX_ACT1_TRANSCRIPT_TURNS:]
 
 
 def _extract_end_session_object(
@@ -65,8 +111,8 @@ def parse_ces_end_session_frame(
         or end_session.get("sessionEscalated") is True
         or end_session.get("session_escalated") is True
     )
-    reason: str = str(
-        metadata.get("reason") or end_session.get("reason") or ""
+    reason: str = sanitize_escalation_reason(
+        str(metadata.get("reason") or end_session.get("reason") or "")
     )
     return CesEndSessionSignal(
         has_end_session=True,
@@ -76,12 +122,12 @@ def parse_ces_end_session_frame(
 
 
 def build_gecx_handoff_room_name(session_id: str) -> str:
-    """Build a sanitized LiveKit handoff room name from a CES session ID."""
+    """Build a deterministic UUIDv5 LiveKit handoff room name from a CES session ID."""
     trimmed: str = session_id.strip()
     if not trimmed:
         raise ValueError("session_id must not be empty")
-    cleaned: str = _NON_ROOM_CHAR_RE.sub("-", trimmed)
-    return f"gecx-handoff-{cleaned[:40]}"
+    handoff_uuid: uuid.UUID = uuid.uuid5(uuid.NAMESPACE_URL, f"gecx-handoff:{trimmed}")
+    return f"gecx-handoff-{handoff_uuid}"
 
 
 def build_voice_terminal_event(
@@ -116,7 +162,7 @@ def build_voice_terminal_event(
         "type": "SESSION_ESCALATED",
         "session_id": cleaned_session_id,
         "app_id": cleaned_app_id,
-        "reason": signal.reason.strip() or "escalate_to_human",
+        "reason": sanitize_escalation_reason(signal.reason) or DEFAULT_ESCALATION_REASON,
         "escalation_id": cleaned_escalation_id,
         "room_name": cleaned_room_name,
         "livekit_token": cleaned_token,

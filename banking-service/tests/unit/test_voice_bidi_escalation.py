@@ -183,3 +183,65 @@ def test_mint_gecx_handoff_token_sets_short_ttl_and_rejects_blank_creds() -> Non
     fallback_events = build_handoff_failure_events()
     assert [e["type"] for e in fallback_events] == ["ERROR", "SESSION_END"]
     assert fallback_events[1]["reason"] == "HANDOFF_PROVISIONING_FAILED"
+
+
+# Covers: PR333-SF8-UuidRoomNameNoPrefixCollision
+def test_build_gecx_handoff_room_name_uses_deterministic_uuid_without_prefix_collision() -> (
+    None
+):
+    prefix: str = "projects/my-long-project-id/locations/us/apps/my-app/sessions/"
+    room_a: str = build_gecx_handoff_room_name(f"{prefix}session-alpha-001")
+    room_b: str = build_gecx_handoff_room_name(f"{prefix}session-beta-002")
+    room_a_again: str = build_gecx_handoff_room_name(f"{prefix}session-alpha-001")
+    assert room_a == room_a_again
+    assert room_a != room_b
+    assert len(room_a) == len("gecx-handoff-") + 36
+
+
+# Covers: PR333-SF5-SanitizeEscalationReason
+def test_sanitize_escalation_reason_bounds_and_masks_digits_while_preserving_empty_closeout() -> (
+    None
+):
+    from utils.ces_escalation_parser import sanitize_escalation_reason
+
+    raw: str = "  Customer\nshared card 4111-2222-3333-4444 " + ("x" * 120)
+    cleaned: str = sanitize_escalation_reason(raw)
+    assert "\n" not in cleaned
+    assert "4111" not in cleaned
+    assert len(cleaned) <= 64
+
+    closeout = parse_ces_end_session_frame({"endSession": {"metadata": {}}}, {})
+    assert closeout.has_end_session is True
+    assert closeout.session_escalated is False
+    assert closeout.reason == ""
+
+
+# Covers: PR333-SF6-TranscriptHygieneAndBounds
+def test_sanitize_act1_transcript_masks_sensitive_digits_and_caps_turns_and_length() -> (
+    None
+):
+    from utils.ces_escalation_parser import sanitize_act1_transcript
+
+    noisy_turns: list[dict[str, str]] = [
+        {"author": "user", "text": f"Turn {i}"} for i in range(65)
+    ]
+    noisy_turns.append(
+        {
+            "author": "user",
+            "text": (
+                "Card 4111 2222 3333 4444 CVV 482 SSN 123-45-6789 PIN 123456 "
+                "account 987654321 last4 3065 charge $1,499.00 " + ("z" * 600)
+            ),
+        }
+    )
+    sanitized: list[dict[str, str]] = sanitize_act1_transcript(noisy_turns)
+    assert len(sanitized) == 60
+    last_text: str = sanitized[-1]["text"]
+    assert len(last_text) <= 500
+    assert "4111" not in last_text
+    assert "482" not in last_text
+    assert "123-45-6789" not in last_text
+    assert "123456" not in last_text
+    assert "987654321" not in last_text
+    assert "3065" in last_text
+    assert "$1,499.00" in last_text

@@ -119,6 +119,13 @@ def test_human_escalation_agent_bundle_and_parent_wiring() -> None:
         for cb in escalation_yaml.get("afterModelCallbacks", [])
     )
     assert "session_escalated=True" in escalation_instruction
+    assert "human fraud specialist" not in escalation_instruction.casefold()
+    assert "human support specialist" in escalation_instruction.casefold()
+    assert "human fraud specialist" not in support_instruction.casefold()
+    desc_cf: str = str(escalation_yaml.get("description", "")).casefold()
+    assert "human fraud specialist" not in desc_cf
+    assert "human support specialist" in desc_cf
+    assert "explicitly requests a human" in desc_cf
 
 
 # Covers: Stage2-CES-Escalation-Callback-ValidPassthrough
@@ -191,3 +198,36 @@ def test_enforce_closeout_does_not_block_transfer_to_human_escalation_agent() ->
         context,
     )
     assert result is None
+
+
+# Covers: PR333-SF7-And-337Nit1-SequenceAndLocalization
+def test_escalation_callback_handles_tuple_parts_and_localizes_fallback() -> None:
+    callback: ModuleType = _load_escalation_callback()
+    tuple_response = SimpleNamespace(
+        content=SimpleNamespace(
+            parts=(
+                _StubPart.from_function_call(
+                    name="end_session",
+                    args={"reason": "done", "session_escalated": False},
+                ),
+            )
+        )
+    )
+    es_ctx = SimpleNamespace(variables={"runtime_language_code": "es-MX"})
+    es_updated = callback.after_model_callback(es_ctx, tuple_response)
+    assert es_updated is not None
+    es_text: str = es_updated.content.parts[0].text_or_transcript()
+    assert "especialista" in es_text.casefold()
+    assert "fraud" not in es_text.casefold()
+    assert es_updated.content.parts[-1].function_call.args["session_escalated"] is True
+
+    fr_ctx = SimpleNamespace(variables={"runtime_language_code": "fr-FR"})
+    fr_updated = callback.after_model_callback(fr_ctx, tuple_response)
+    assert fr_updated is not None
+    assert "spécialiste" in fr_updated.content.parts[0].text_or_transcript().casefold()
+
+    en_updated = callback.after_model_callback(SimpleNamespace(), tuple_response)
+    assert en_updated is not None
+    en_text: str = en_updated.content.parts[0].text_or_transcript().casefold()
+    assert "human support specialist" in en_text
+    assert "fraud" not in en_text
