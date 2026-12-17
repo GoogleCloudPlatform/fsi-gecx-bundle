@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Annotated, Generator
 
@@ -48,8 +49,9 @@ HA_PART: str = f"{CONV_NAME}/participants/ha-1"
 
 
 class _StubCompanionClient:
-    def __init__(self, fail_status: int) -> None:
+    def __init__(self, fail_status: int, recorded_turns: list[list[ConversationTurn]] | None = None) -> None:
         self.fail_status: int = fail_status
+        self.recorded_turns: list[list[ConversationTurn]] | None = recorded_turns
 
     def _maybe_fail(self, action: str) -> None:
         if self.fail_status >= 400:
@@ -59,6 +61,8 @@ class _StubCompanionClient:
         self, customer_id: str, crm_summary: str, prior_turns: list[ConversationTurn]
     ) -> CompanionProactiveState:
         self._maybe_fail("create conversation")
+        if self.recorded_turns is not None:
+            self.recorded_turns.append(list(prior_turns))
         return CompanionProactiveState(
             conversation_name=CONV_NAME,
             end_user_participant=EU_PART,
@@ -118,6 +122,7 @@ def _build_client(
     caller_token: ValidatedToken,
     enabled: bool,
     fail_status: int,
+    recorded_turns: list[list[ConversationTurn]] | None = None,
 ) -> tuple[TestClient, Session]:
     engine = create_db_engine(f"sqlite:///{tmp_path / 'router_test.db'}")
     User.__table__.create(bind=engine, checkfirst=True)
@@ -152,7 +157,7 @@ def _build_client(
     def _override_client(
         config: Annotated[AgentAssistRuntimeConfig, Depends(agent_assist.get_enabled_runtime_config)],
     ) -> _StubCompanionClient:
-        return _StubCompanionClient(fail_status)
+        return _StubCompanionClient(fail_status, recorded_turns)
 
     app.dependency_overrides[get_db] = _override_db
     app.dependency_overrides[get_current_user] = _override_user
@@ -267,3 +272,138 @@ def test_utterance_participants_resource_guards_and_upstream_error_mapping(
         assert r503.status_code == 503
     finally:
         db_503.close()
+
+
+# Covers: Issue337-Task5-GenericConfig500Detail
+def test_get_enabled_runtime_config_returns_generic_500_and_logs_error_type(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.ERROR, logger="routers.agent_assist")
+    monkeypatch.setenv("ENABLE_AGENT_ASSIST", "true")
+    monkeypatch.setenv("PROJECT_ID", "demo-proj")
+    monkeypatch.setenv("AGENT_ASSIST_DIALOGFLOW_LOCATION", "global")
+    monkeypatch.delenv("AGENT_ASSIST_CONVERSATION_PROFILE_ID", raising=False)
+    monkeypatch.setenv("AGENT_ASSIST_PUBSUB_TOPIC_ID", "projects/demo-proj/topics/t1")
+    monkeypatch.setenv("AGENT_ASSIST_PUBSUB_SUBSCRIPTION_ID", "projects/demo-proj/subscriptions/s1")
+    monkeypatch.setenv("AGENT_ASSIST_SCENARIO_CONFIG_PATH", "/etc/secret/internal_scenario.json")
+
+    with pytest.raises(HTTPException) as exc_info:
+        agent_assist.get_enabled_runtime_config()
+
+    assert exc_info.value.status_code == 500
+    assert exc_info.value.detail == "Agent Assist is misconfigured."
+    assert "/etc/secret/internal_scenario.json" not in str(exc_info.value.detail)
+    assert "AGENT_ASSIST_CONVERSATION_PROFILE_ID" not in str(exc_info.value.detail)
+    assert "error_type=ValueError" in caplog.text
+    assert "/etc/secret/internal_scenario.json" not in caplog.text
+
+
+# Covers: Issue337-Task5-CapTurnTextsBoundsKeysAndValues
+def test_cap_turn_texts_allows_only_expected_keys_and_bounds_lengths() -> None:
+    oversized_key: str = "k" * 200
+    capped: list[dict[str, str]] = agent_assist._cap_turn_texts(
+        [
+            {
+                "author": "user" + ("x" * 100),
+                "text": "hello " + ("y" * 1500),
+                "extra_field": "z" * 500,
+                oversized_key: "secret",
+            }
+        ]
+    )
+    assert len(capped) == 1
+    assert set(capped[0].keys()) == {"author", "text"}
+    assert len(capped[0]["author"]) == 32
+    assert len(capped[0]["text"]) == 1000
+
+
+# Covers: Issue337-Task6-RealRequireSupportStaffInDeployedMode
+def test_deployed_mode_runs_real_require_support_staff_overriding_only_get_current_user(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("K_SERVICE", "banking-service")
+    monkeypatch.delenv("ENABLE_AGENT_ASSIST", raising=False)
+
+    app = FastAPI()
+    app.include_router(agent_assist.router)
+    current_token: dict[str, ValidatedToken] = {"value": _customer_token()}
+    app.dependency_overrides[get_current_user] = lambda: current_token["value"]
+    client = TestClient(app)
+
+    assert client.get("/agent-assist/status").status_code == 403
+    assert (
+        client.post(
+            "/agent-assist/sessions/complete",
+            json={"conversation_name": CONV_NAME},
+        ).status_code
+        == 403
+    )
+
+    current_token["value"] = ValidatedToken(
+        claims={"sub": "staff-unverified", "email": "sup@google.com", "email_verified": False}
+    )
+    assert client.get("/agent-assist/status").status_code == 403
+
+    current_token["value"] = _staff_token()
+    status_resp = client.get("/agent-assist/status")
+    assert status_resp.status_code == 200
+    assert status_resp.json() == {"enabled": False}
+
+    disabled_resp = client.post(
+        "/agent-assist/sessions/complete",
+        json={"conversation_name": CONV_NAME},
+    )
+    assert disabled_resp.status_code == 503
+    assert disabled_resp.json()["detail"] == "Agent Assist is disabled."
+
+
+# Covers: Issue337-ReviewFollowup-BackfillTranscriptSanitization
+def test_start_sanitizes_client_and_db_backfill_transcripts_before_dialogflow(
+    tmp_path: Path,
+) -> None:
+    recorded_turns: list[list[ConversationTurn]] = []
+    client, db = _build_client(tmp_path, _staff_token(), True, 200, recorded_turns)
+    try:
+        esc = Escalation(
+            room_name="r-backfill",
+            customer_id="cust-backfill",
+            reason="help",
+            status="PENDING",
+            transcript=[
+                {"author": "user", "text": "my card number is 4111 1111"},
+                {"author": "user", "text": "1111 1111 and cvv is 731"},
+            ],
+        )
+        db.add(esc)
+        db.commit()
+
+        db_resp = client.post(
+            "/agent-assist/sessions/start",
+            json={"customer_id": "cust-backfill", "escalation_id": str(esc.id)},
+        )
+        assert db_resp.status_code == 200
+
+        client_resp = client.post(
+            "/agent-assist/sessions/start",
+            json={
+                "customer_id": "cust-backfill",
+                "transcript": [
+                    {"author": "user", "text": "4111, 1111, 1111, 1111"},
+                    {"author": "agent", "text": "Thanks, my pin is one two three four"},
+                ],
+            },
+        )
+        assert client_resp.status_code == 200
+
+        assert len(recorded_turns) == 2
+        assert [(t.role, t.text) for t in recorded_turns[0]] == [
+            ("END_USER", "my card number is [REDACTED-CARD]"),
+            ("END_USER", "[REDACTED-CARD] and cvv is [REDACTED]"),
+        ]
+        assert [(t.role, t.text) for t in recorded_turns[1]] == [
+            ("END_USER", "[REDACTED-CARD]"),
+            ("HUMAN_AGENT", "Thanks, my pin is [REDACTED]"),
+        ]
+    finally:
+        db.close()

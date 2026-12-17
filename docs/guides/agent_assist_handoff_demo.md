@@ -14,6 +14,7 @@ When `enable_agent_assist = false` (the default), the backend Agent Assist route
 - Two browser windows (or two laptops):
   - **Window A (Customer):** signed in on `/support/voice`
   - **Window B (Supervisor):** signed in with admin/support access on `/admin/support`
+    - On Cloud Run (`K_SERVICE` set), supervisors must sign in with a verified Google account (`email_verified: true`) whose domain is in the `support_email_domains` Terraform variable (default `google.com`, `gcp.solutions`, `altostrat.com`).
 - Optional for live voice transcription: a Chromium-based browser (such as Google Chrome) with microphone access for Web Speech API (`SpeechRecognition`), which streams browser speech audio to Google's speech recognition service. Firefox does not support `SpeechRecognition`; use the built-in Manual Utterance Fallback bar in `/admin/support` when speech recognition is unavailable or undesired.
 
 ---
@@ -85,11 +86,11 @@ Re-run `terraform apply -var-file=./terraform.tfvars` (and redeploy `banking-ser
 3. **Expected behavior:**
    - **Window A** displays *"Representative <Name> joined the session."* with live two-way WebRTC audio.
    - In the left column (`#live-chat-history`), **Customer** turns align on the left while **AI Assistant (Pre-Escalation)** and **Specialist (You)** turns align on the right, separated by a **`LIVE SPECIALIST TAKEOVER`** divider once live turns arrive—immediately confirming Nova already updated the credit limit from `$10,000.00` to `$11,000.00` so the customer never repeats themselves.
-   - In the right-hand **Agent Assist Companion** sidebar, `banking-service` backfills the Act 1 transcript and customer CRM summary and streams **Proactive Guidance** (starting with KYC verification), **Suggested Response** voice cues, and **Recommended Action** cards above the fold.
+   - In the right-hand **Agent Assist Companion** sidebar, `banking-service` backfills the Act 1 transcript and customer CRM summary and streams **Proactive Guidance** (starting with KYC verification), **Suggested Response** voice cues, and **Manual Supervisor Actions** cards above the fold.
 4. **Co-Browsing Highlight, Regulation E Disclosure & Card Freeze:**
    - In the bottom-left **Co-Browsing Control Panel**, click **Highlight** on the suspicious charges to walk through them live on **Window A**'s Statement Ledger.
    - Speak into either microphone (or use the compact manual utterance bar at the bottom of the Companion sidebar) as the customer confirms the charges are unauthorized.
-   - **Agent Assist Companion** surfaces the **Regulation E (`12 CFR Part 1005`)** zero-liability guidance and a **Suggested Response** cue. When Dialogflow returns a matching SOP `displayTitle`, the **Recommended Action** section activates **`Confirm & Freeze Card`**; otherwise, the specialist follows the Companion guidance and clicks **Freeze Credit Card** directly in **Supervisor Quick Actions**.
-   - Deliver the Regulation E disclosure and execute the card freeze (either via **`Confirm & Freeze Card`** in **Recommended Action** or **Freeze Credit Card** in **Supervisor Quick Actions**).
-   - **Expected behavior:** `banking-service` updates the card status in AlloyDB to `BLOCKED` (turning **Recommended Action** to emerald **`EXECUTED`** when triggered from the Companion card), and LiveKit DataChannel broadcasts `CARD_STATUS_LOCK`, flipping the customer's card visual in **Window A** to **`CARD FROZEN`** in real time.
+   - **Agent Assist Companion** surfaces the **Regulation E (`12 CFR Part 1005`)** zero-liability guidance and a **Suggested Response** cue. When Dialogflow returns a matching SOP `displayTitle`, the **Manual Supervisor Actions** section activates **`Confirm & Freeze Card`**; otherwise, the specialist follows the Companion guidance and clicks **Freeze Credit Card** directly in **Supervisor Quick Actions**.
+   - Deliver the Regulation E disclosure and execute the card freeze (either via **`Confirm & Freeze Card`** in **Manual Supervisor Actions** or **Freeze Credit Card** in **Supervisor Quick Actions**).
+   - **Expected behavior:** `banking-service` updates the card status in AlloyDB to `BLOCKED` (turning **Manual Supervisor Actions** to emerald **`EXECUTED`** when triggered from the Companion card), and LiveKit DataChannel broadcasts `CARD_STATUS_LOCK`, flipping the customer's card visual in **Window A** to **`CARD FROZEN`** in real time.
 5. Click **Disconnect Session** in **Window B** to close the LiveKit room and complete both the escalation record and the Agent Assist conversation.

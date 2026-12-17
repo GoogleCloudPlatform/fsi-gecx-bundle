@@ -108,7 +108,7 @@ class DialogflowCompanionClient:
 
     def _raise_for_http_error(self, action: str, response: _HttpResponse) -> None:
         if response.status_code >= 400:
-            LOGGER.error("Agent Assist %s failed status=%s body=%s", action, response.status_code, response.text[:500])
+            LOGGER.error("Agent Assist %s failed status=%s", action, response.status_code)
             raise CompanionUpstreamError(action=action, status_code=response.status_code)
 
     def _post_raw(
@@ -163,15 +163,20 @@ class DialogflowCompanionClient:
         if not ack_ids:
             return
         sub: str = self.runtime_config.env.pubsub_subscription_id
-        resp: _HttpResponse = self._post_raw(
-            f"https://pubsub.googleapis.com/v1/{sub}:modifyAckDeadline",
-            self._headers,
-            {"ackIds": ack_ids, "ackDeadlineSeconds": 0},
-            "Pub/Sub modifyAckDeadline",
-            DEFAULT_HTTP_TIMEOUT_SECONDS,
-        )
+        action: str = "Pub/Sub modifyAckDeadline"
+        try:
+            resp: _HttpResponse = self._post_raw(
+                f"https://pubsub.googleapis.com/v1/{sub}:modifyAckDeadline",
+                self._headers,
+                {"ackIds": ack_ids, "ackDeadlineSeconds": 0},
+                action,
+                DEFAULT_HTTP_TIMEOUT_SECONDS,
+            )
+        except CompanionUpstreamError as exc:
+            LOGGER.warning("Agent Assist %s failed status=%s", exc.action, exc.status_code)
+            return
         if resp.status_code >= 400:
-            LOGGER.warning("Agent Assist Pub/Sub modifyAckDeadline failed (%s): %s", resp.status_code, resp.text[:500])
+            LOGGER.warning("Agent Assist %s failed status=%s", action, resp.status_code)
 
     def _poll_pubsub_batch(
         self, conversation_name: str, defer_nack: list[str] | None, poll_timeout_seconds: int
