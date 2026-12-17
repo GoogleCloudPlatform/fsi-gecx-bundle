@@ -111,3 +111,13 @@ output "gemini_enterprise_web_url" {
   description = "Generated end-user web console URL for the Gemini Enterprise app."
   value       = local.gemini_enterprise_web_url
 }
+
+output "agent_assist_pubsub_topic" {
+  description = "Pub/Sub topic ID for Agent Assist Companion Agent events when enabled."
+  value       = var.enable_agent_assist ? google_pubsub_topic.agent_assist_companion_events[0].id : null
+}
+
+output "agent_assist_pubsub_subscription" {
+  description = "Pub/Sub subscription ID for Agent Assist Companion Agent events when enabled."
+  value       = var.enable_agent_assist ? google_pubsub_subscription.agent_assist_companion_sub[0].id : null
+}

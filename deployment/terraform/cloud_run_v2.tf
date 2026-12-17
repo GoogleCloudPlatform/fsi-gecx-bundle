@@ -313,6 +313,62 @@ resource "google_cloud_run_v2_service" "banking_service" {
           value = local.iap_audiences
         }
       }
+
+      dynamic "env" {
+        for_each = local.agent_assist_runtime_enabled ? [1] : []
+        content {
+          name  = "PROJECT_ID"
+          value = var.project_id
+        }
+      }
+
+      dynamic "env" {
+        for_each = local.agent_assist_runtime_enabled ? [1] : []
+        content {
+          name  = "ENABLE_AGENT_ASSIST"
+          value = "true"
+        }
+      }
+
+      dynamic "env" {
+        for_each = local.agent_assist_runtime_enabled ? [1] : []
+        content {
+          name  = "AGENT_ASSIST_DIALOGFLOW_LOCATION"
+          value = var.agent_assist_dialogflow_location
+        }
+      }
+
+      dynamic "env" {
+        for_each = local.agent_assist_runtime_enabled ? [1] : []
+        content {
+          name  = "AGENT_ASSIST_CONVERSATION_PROFILE_ID"
+          value = var.agent_assist_conversation_profile_id
+        }
+      }
+
+      dynamic "env" {
+        for_each = local.agent_assist_runtime_enabled ? [1] : []
+        content {
+          name  = "AGENT_ASSIST_PUBSUB_TOPIC_ID"
+          value = google_pubsub_topic.agent_assist_companion_events[0].id
+        }
+      }
+
+      dynamic "env" {
+        for_each = local.agent_assist_runtime_enabled ? [1] : []
+        content {
+          name  = "AGENT_ASSIST_PUBSUB_SUBSCRIPTION_ID"
+          value = google_pubsub_subscription.agent_assist_companion_sub[0].id
+        }
+      }
+
+      dynamic "env" {
+        for_each = local.agent_assist_runtime_enabled ? [1] : []
+        content {
+          name  = "AGENT_ASSIST_SCENARIO_CONFIG_PATH"
+          value = var.agent_assist_scenario_config_path
+        }
+      }
     }
   }
 
@@ -338,6 +394,8 @@ resource "google_cloud_run_v2_service" "banking_service" {
     google_alloydb_user.service_iam_users,
     google_project_iam_member.banking_service_sa_alloydb_client,
     google_project_iam_member.banking_service_sa_service_usage_consumer,
+    google_pubsub_subscription_iam_member.banking_service_pubsub_subscriber,
+    google_project_iam_member.banking_sa_dialogflow_client,
   ]
 }
 
@@ -525,6 +583,13 @@ resource "google_cloud_run_v2_service" "banking_ui" {
       env {
         name  = "VITE_ENABLE_AVATAR_MODALITY"
         value = tostring(var.enable_avatar_modality)
+      }
+      dynamic "env" {
+        for_each = local.agent_assist_runtime_enabled ? [1] : []
+        content {
+          name  = "VITE_ENABLE_AGENT_ASSIST"
+          value = "true"
+        }
       }
       dynamic "env" {
         for_each = var.console_viewer_group_join_url != null ? [1] : []
