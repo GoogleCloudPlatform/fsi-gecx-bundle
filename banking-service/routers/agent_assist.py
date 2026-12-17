@@ -49,6 +49,7 @@ from services.companion_client import (
 )
 from utils.agent_assist_config import is_agent_assist_enabled_from_env, load_agent_assist_config_from_env
 from utils.auth import require_support_staff
+from utils.ces_escalation_parser import sanitize_act1_transcript
 from utils.database import get_db
 
 router: APIRouter = APIRouter(prefix="/agent-assist", tags=["Agent Assist"])
@@ -169,7 +170,7 @@ def _resolve_transcript_turns(db: Session, payload: AgentAssistStartRequest, cus
                 raw_turns = _cap_turn_texts(
                     [{str(k): str(v) for k, v in item.items()} for item in escalation.transcript if isinstance(item, dict)]
                 )
-    return normalize_act1_transcript_for_backfill(raw_turns)
+    return normalize_act1_transcript_for_backfill(sanitize_act1_transcript(raw_turns))
 
 
 @router.get("/status", response_model=AgentAssistStatusResponse)

@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from models.ces_escalation import CesEndSessionSignal, GecxHandoffRoomGrant
@@ -253,25 +255,52 @@ def test_sanitize_act1_transcript_masks_sensitive_digits_and_caps_turns_and_leng
     [
         ("my card is 4111  1111  1111  1111", "my card is [REDACTED-CARD]"),
         ("my card is 4111\u00a01111\t1111\n1111", "my card is [REDACTED-CARD]"),
+        ("It's 4111, 1111, 1111, 1111.", "It's [REDACTED-CARD]."),
+        ("4111. 1111. 1111. 1111.", "[REDACTED-CARD]."),
         ("4111.1111.1111.1111", "[REDACTED-CARD]"),
+        ("4111... 1111... 1111... 1111", "[REDACTED-CARD]"),
         ("4111 - 1111 - 1111 - 1111", "[REDACTED-CARD]"),
         ("4111/1111/1111/1111", "[REDACTED-CARD]"),
         ("4111\u20131111\u20131111\u20131111", "[REDACTED-CARD]"),
+        ("4111\u200b1111\u200b1111\u200b1111", "[REDACTED-CARD]"),
+        ("4111\xad1111\xad1111\xad1111", "[REDACTED-CARD]"),
+        ("4111\u22121111\u22121111\u22121111", "[REDACTED-CARD]"),
         ("card 4 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1", "card [REDACTED-CARD]"),
-        ("digits 9 9 9 9 9 9 9 9 9 9 9 9 9 9 9 9", "digits [REDACTED-CARD]"),
-        ("4111 1111 1111 1111 12/28", "[REDACTED-CARD] 12/28"),
+        ("digits 9 9 9 9 9 9 9 9 9 9 9 9 9 9 9 9", "digits [REDACTED-NUMBER]"),
+        ("4111 1111 1111 1111, 12/27, 123", "[REDACTED-CARD], [REDACTED], [REDACTED]"),
+        (
+            "Sure, 4111 1111 1111 1111, expires 12/27, and the code is 123.",
+            "Sure, [REDACTED-CARD], expires [REDACTED], and the code is [REDACTED].",
+        ),
+        ("4111 1111 1111 1111 1227", "[REDACTED-CARD] [REDACTED]"),
+        ("4111 one one one one 1111 1111", "[REDACTED-CARD]"),
+        (
+            "four double one one double one one one double one one one double one one",
+            "[REDACTED-NUMBER]",
+        ),
+        (
+            "four one one one. one one one one. one one one one. one one one one.",
+            "[REDACTED-CARD].",
+        ),
         ("ssn 123-45-6789", "ssn [REDACTED-SSN]"),
         ("ssn 123 45 6789", "ssn [REDACTED-SSN]"),
         ("ssn 123.45.6789", "ssn [REDACTED-SSN]"),
         ("cvv: 1 2 3", "cvv: [REDACTED]"),
         ("CVC2 is 1 2 3 4", "CVC2 is [REDACTED]"),
-        ("the code on the back is 123", "the code on the back is [REDACTED]"),
+        ("cvv seven three one", "cvv [REDACTED]"),
+        ("the code on the back is seven three one", "the code on the back is [REDACTED]"),
         ("security code is 4 8 2", "security code is [REDACTED]"),
+        ("my pin is one two three four", "my pin is [REDACTED]"),
         ("my pin number is 1234", "my pin number is [REDACTED]"),
         ("my pin is 1 2 3 4", "my pin is [REDACTED]"),
-        ("four one one one, one one one one, one one one one", "[REDACTED-NUMBER]"),
-        ("Oh-one-two-three-four-five", "[REDACTED-NUMBER]"),
-        ("zero one two three four five six", "[REDACTED-NUMBER]"),
+        ("p i n is 1 2 3 4", "p i n is [REDACTED]"),
+        ("cvv is 482 1234", "cvv is [REDACTED] 1234"),
+        ("cvv is 482 12/28", "cvv is [REDACTED] 12/28"),
+        ("my pin is 1234 5678", "my pin is [REDACTED] 5678"),
+        ("my ssn is 6789", "my ssn is [REDACTED]"),
+        ("four one one one, one one one one, one one one one", "[REDACTED-DIGITS]"),
+        ("Oh-one-two-three-four-five", "[REDACTED-DIGITS]"),
+        ("zero one two three four five six", "[REDACTED-DIGITS]"),
     ],
 )
 def test_sanitize_transcript_text_and_reason_mask_all_bypass_patterns(
@@ -286,31 +315,48 @@ def test_sanitize_transcript_text_and_reason_mask_all_bypass_patterns(
     assert sanitize_escalation_reason(raw_text) == expected[:64].strip()
 
 
-# Covers: Issue337-Task1-NegativeCasesAndExplicit11000Decision
+# Covers: Issue337-ReviewFollowup-ReasonMasking
+def test_sanitize_escalation_reason_masks_comma_separated_card_preserving_reason() -> (
+    None
+):
+    from utils.ces_escalation_parser import sanitize_escalation_reason
+
+    assert (
+        sanitize_escalation_reason("4111, 1111, 1111, 1111 dispute")
+        == "[REDACTED-CARD] dispute"
+    )
+
+
+# Covers: Issue337-Task1-NegativeCasesAndRaisedLongDigitsThreshold
 @pytest.mark.parametrize(
-    ("raw_text", "expected"),
+    "safe_text",
     [
-        ("$10,000", "$10,000"),
-        ("$11,000.00", "$11,000.00"),
-        ("$1,234.56", "$1,234.56"),
-        ("card ending in 1234", "card ending in 1234"),
-        ("call me at 3pm", "call me at 3pm"),
-        ("short run one two three four five", "short run one two three four five"),
-        # Explicit decision: unformatted 5-digit "11000" matches the preserved
-        # 5+ digit rule (_LONG_DIGITS_RE) and is masked, while "$11,000.00" is kept.
-        ("increase to 11000", "increase to [REDACTED-DIGITS]"),
+        "$10,000",
+        "$11,000.00",
+        "$1,234.56",
+        "increase to 11000",
+        "card ending in 1234",
+        "call me at 3pm",
+        "one of my cards",
+        "2026-04-17",
+        "04/17/1990",
+        "555-123-4567",
+        "1-800-555-1234",
+        "I have two cards and one account",
     ],
 )
-def test_sanitize_transcript_text_preserves_safe_numbers_and_documents_five_digit_rule(
-    raw_text: str, expected: str
+def test_sanitize_transcript_text_preserves_safe_numbers_and_prose(
+    safe_text: str,
 ) -> None:
     from utils.ces_escalation_parser import sanitize_transcript_text
 
-    assert sanitize_transcript_text(raw_text) == expected
+    assert sanitize_transcript_text(safe_text) == safe_text
 
 
-# Covers: Issue337-Task2-AuthorAllowlist
-def test_sanitize_act1_transcript_allowlists_authors() -> None:
+# Covers: Issue337-Task2-AuthorAllowlistAndCrossTurnSplit
+def test_sanitize_act1_transcript_allowlists_authors_and_masks_cross_turn_cards() -> (
+    None
+):
     from utils.ces_escalation_parser import sanitize_act1_transcript
 
     sanitized = sanitize_act1_transcript(
@@ -331,3 +377,52 @@ def test_sanitize_act1_transcript_allowlists_authors() -> None:
         {"author": "system", "text": "Empty author"},
         {"author": "system", "text": "Injected author"},
     ]
+
+    split_two = sanitize_act1_transcript(
+        [
+            {"author": "user", "text": "my card number is 4111 1111"},
+            {"author": "user", "text": "1111 1111"},
+        ]
+    )
+    assert split_two == [
+        {"author": "user", "text": "my card number is [REDACTED-CARD]"},
+        {"author": "user", "text": "[REDACTED-CARD]"},
+    ]
+
+    split_three = sanitize_act1_transcript(
+        [
+            {"author": "user", "text": "4111 1111"},
+            {"author": "user", "text": "1111"},
+            {"author": "user", "text": "1111"},
+        ]
+    )
+    assert split_three == [
+        {"author": "user", "text": "[REDACTED-CARD]"},
+        {"author": "user", "text": "[REDACTED-CARD]"},
+        {"author": "user", "text": "[REDACTED-CARD]"},
+    ]
+
+    interrupted = sanitize_act1_transcript(
+        [
+            {"author": "user", "text": "4111 1111"},
+            {"author": "agent", "text": "Go ahead"},
+            {"author": "user", "text": "1111 1111"},
+        ]
+    )
+    assert interrupted == [
+        {"author": "user", "text": "4111 1111"},
+        {"author": "agent", "text": "Go ahead"},
+        {"author": "user", "text": "1111 1111"},
+    ]
+
+
+# Covers: Issue337-ReviewFollowup-LinearTimeAdversarialInput
+def test_sanitize_transcript_text_runs_linear_time_on_10k_adversarial_input() -> None:
+    from utils.ces_escalation_parser import sanitize_transcript_text
+
+    adversarial: str = ("1 " * 2500) + ("one " * 1000) + ("pin " + "a" * 50) * 20
+    assert len(adversarial) >= 10000
+    start: float = time.perf_counter()
+    sanitize_transcript_text(adversarial)
+    elapsed: float = time.perf_counter() - start
+    assert elapsed < 0.1

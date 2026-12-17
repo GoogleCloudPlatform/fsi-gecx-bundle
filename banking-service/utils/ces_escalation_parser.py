@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 import re
+import unicodedata
 import uuid
 
 from livekit import api as lk_api
@@ -29,27 +30,117 @@ DEFAULT_ESCALATION_REASON: str = "escalate_to_human"
 MAX_ACT1_TRANSCRIPT_TURNS: int = 60
 MAX_ACT1_TURN_CHARS: int = 500
 _ALLOWED_TRANSCRIPT_AUTHORS: frozenset[str] = frozenset({"user", "agent", "system"})
+_TRAILING_CARD_SECRET_WINDOW_CHARS: int = 40
+_MAX_CROSS_TURN_USER_TURNS: int = 3
+
+_DASH_TRANSLATION: dict[int, str] = str.maketrans(
+    {
+        "\u2212": "-",
+        "\u2010": "-",
+        "\u2011": "-",
+        "\u2012": "-",
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u2015": "-",
+    }
+)
+_SPOKEN_DIGIT_VALUES: dict[str, str] = {
+    "zero": "0",
+    "oh": "0",
+    "o": "0",
+    "one": "1",
+    "two": "2",
+    "three": "3",
+    "four": "4",
+    "five": "5",
+    "six": "6",
+    "seven": "7",
+    "eight": "8",
+    "nine": "9",
+}
+_SPOKEN_WORD_PATTERN: str = "|".join(_SPOKEN_DIGIT_VALUES)
+_SPOKEN_UNIT_PATTERN: str = (
+    rf"(?:(?:double|triple)\s+)?(?:{_SPOKEN_WORD_PATTERN})(?!')"
+)
+_SPOKEN_UNIT_RE: re.Pattern[str] = re.compile(
+    rf"(?i)\b(?:(?P<mult>double|triple)\s+)?(?P<word>{_SPOKEN_WORD_PATTERN})\b(?!')"
+)
+_SPOKEN_RUN_RE: re.Pattern[str] = re.compile(
+    rf"(?i)\b{_SPOKEN_UNIT_PATTERN}(?:[\s,-]+{_SPOKEN_UNIT_PATTERN})*\b"
+)
+_SECRET_KEYWORD_PATTERN: str = (
+    r"(?:cvv2?|cvc2?|security code|code on the back|the code is|pin number|pins?|p ?i ?n|ssn)"
+)
+_SECRET_KEYWORD_PREFIX_RE: re.Pattern[str] = re.compile(
+    rf"(?i)\b{_SECRET_KEYWORD_PATTERN}\b(?:\s*(?:is|:|#))?\s+$"
+)
 
 _CONTROL_CHAR_RE: re.Pattern[str] = re.compile(r"[\x00-\x1f\x7f]+")
 _WHITESPACE_RE: re.Pattern[str] = re.compile(r"\s+")
+# After Step 1 normalization, whitespace is single spaces and dashes are ASCII '-'.
 _CARD_CANDIDATE_RE: re.Pattern[str] = re.compile(
-    r"(?<!\d)\d+(?:(?: ?[-\u2010-\u2015] ?|[ ./])\d+)*(?!\d)"
+    r"(?<!\d)\d+(?:(?: ?[,.;:/-]+ ?| )\d+)*(?!\d)"
 )
-_CARD_SEP_SPLIT_RE: re.Pattern[str] = re.compile(r"( ?[-\u2010-\u2015] ?|[ ./])")
-_GROUPED_CARD_RE: re.Pattern[str] = re.compile(
-    r"(?<!\d)(?:\d{4}[\s-]){2,3}\d{4,7}(?!\d)"
+_CARD_SEP_SPLIT_RE: re.Pattern[str] = re.compile(r"( ?[,.;:/-]+ ?| )")
+_TRAILING_CARD_SECRET_RE: re.Pattern[str] = re.compile(
+    r"(?<![\d,$])(?:(?:0[1-9]|1[0-2])/(?:\d{4}|\d{2})(?!\d)|\d{3,4}(?!\d)(?!,\d{3})(?!\.\d))"
 )
-_SSN_RE: re.Pattern[str] = re.compile(
-    r"(?<!\d)\d{3}(?: ?[-\u2010-\u2015] ?|[ .])\d{2}(?: ?[-\u2010-\u2015] ?|[ .])\d{4}(?!\d)"
-)
+_SSN_RE: re.Pattern[str] = re.compile(r"(?<!\d)\d{3}(?: ?- ?|[ .])\d{2}(?: ?- ?|[ .])\d{4}(?!\d)")
 _LABELED_SECRET_RE: re.Pattern[str] = re.compile(
-    r"(?i)(\b(?:cvv2?|cvc2?|security code|code on the back|pin(?: number)?)\b[^\[\]\d]{0,25}?)(?<!\d)\d(?:[ .-]?\d){2,5}(?!\d)(?![ .-]?\d)"
+    rf"(?i)(\b{_SECRET_KEYWORD_PATTERN}\b[^\[\]\d]{{0,40}}?)(?<!\d)(?:\d{{3,6}}|\d(?:[ .-]\d){{2,5}})(?!\d)"
 )
-_SPOKEN_DIGIT_WORD: str = r"(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)"
-_SPOKEN_DIGITS_RE: re.Pattern[str] = re.compile(
-    rf"(?i)\b{_SPOKEN_DIGIT_WORD}(?:[\s,-]+{_SPOKEN_DIGIT_WORD}){{5,}}\b"
-)
-_LONG_DIGITS_RE: re.Pattern[str] = re.compile(r"(?<!\d)\d{5,}(?!\d)")
+_LONG_DIGITS_RE: re.Pattern[str] = re.compile(r"(?<!\d)\d{6,}(?!\d)")
+
+
+def _normalize_text(raw_text: str) -> str:
+    """Apply NFKC, strip Unicode Cf chars, unify dashes, and collapse whitespace."""
+    normalized: str = unicodedata.normalize("NFKC", raw_text)
+    normalized = "".join(ch for ch in normalized if unicodedata.category(ch) != "Cf")
+    normalized = _CONTROL_CHAR_RE.sub(" ", normalized).translate(_DASH_TRANSLATION)
+    return _WHITESPACE_RE.sub(" ", normalized).strip()
+
+
+def _convert_spoken_digits(text: str) -> str:
+    """Convert spoken digit runs (and post-keyword single digit words) to numerals."""
+
+    def _replace_run(match: re.Match[str]) -> str:
+        run_text: str = match.group(0)
+        units: list[re.Match[str]] = list(_SPOKEN_UNIT_RE.finditer(run_text))
+        expanded_parts: list[str] = []
+        for unit in units:
+            digit: str = _SPOKEN_DIGIT_VALUES[unit.group("word").lower()]
+            mult: str | None = unit.group("mult")
+            repeat: int = 3 if mult and mult.lower() == "triple" else (2 if mult else 1)
+            expanded_parts.append(digit * repeat)
+        total_digits: int = sum(len(part) for part in expanded_parts)
+
+        if total_digits == 1:
+            if _SECRET_KEYWORD_PREFIX_RE.search(text[: match.start()]):
+                return expanded_parts[0]
+            return run_text
+
+        if (
+            total_digits == 2
+            and len(units) == 2
+            and "," in run_text
+            and units[0].group("word").lower() in {"oh", "o"}
+        ):
+            return run_text
+
+        if total_digits >= 3:
+            return "".join(expanded_parts)
+
+        # Two plain digit words (e.g., "one two") -> keep separator structure
+        out: list[str] = []
+        cursor: int = 0
+        for unit, digits in zip(units, expanded_parts, strict=True):
+            out.append(run_text[cursor : unit.start()])
+            out.append(digits)
+            cursor = unit.end()
+        out.append(run_text[cursor:])
+        return "".join(out)
+
+    return _SPOKEN_RUN_RE.sub(_replace_run, text)
 
 
 def _passes_luhn(digits: str) -> bool:
@@ -74,11 +165,10 @@ def _mask_card_match(match: re.Match[str]) -> str:
 
     if 13 <= total_digits <= 19:
         joined: str = "".join(digit_groups)
-        all_single_digits: bool = len(digit_groups) >= 13 and all(
-            len(group) == 1 for group in digit_groups
-        )
-        if all_single_digits or _passes_luhn(joined):
+        if _passes_luhn(joined):
             return "[REDACTED-CARD]"
+        if len(digit_groups) == 1:
+            return "[REDACTED-NUMBER]"
 
     if len(digit_groups) == 1:
         return span_text
@@ -86,6 +176,7 @@ def _mask_card_match(match: re.Match[str]) -> str:
     out: list[str] = []
     idx: int = 0
     group_count: int = len(digit_groups)
+    found_luhn: bool = False
     while idx < group_count:
         acc_digits: str = ""
         all_single: bool = True
@@ -97,11 +188,14 @@ def _mask_card_match(match: re.Match[str]) -> str:
             digit_len: int = len(acc_digits)
             if digit_len > 19:
                 break
-            if 13 <= digit_len <= 19 and (
-                (all_single and (end - idx + 1) >= 13) or _passes_luhn(acc_digits)
-            ):
+            if 13 <= digit_len <= 19 and _passes_luhn(acc_digits):
                 best_end = end + 1
+                if not all_single:
+                    break
+            elif best_end is not None and not all_single:
+                break
         if best_end is not None:
+            found_luhn = True
             out.append("[REDACTED-CARD]")
             idx = best_end
             if idx < group_count:
@@ -111,19 +205,46 @@ def _mask_card_match(match: re.Match[str]) -> str:
             if idx + 1 < group_count:
                 out.append(parts[2 * idx + 1])
             idx += 1
+
+    if not found_luhn and 13 <= total_digits <= 19:
+        return "[REDACTED-NUMBER]"
+    return "".join(out)
+
+
+def _mask_trailing_card_secrets(text: str) -> str:
+    """Mask expiry (MM/YY, MM/YYYY, MMYY) or 3-4 digit CVV within ~40 chars after [REDACTED-CARD]."""
+    marker: str = "[REDACTED-CARD]"
+    if marker not in text:
+        return text
+    out: list[str] = []
+    cursor: int = 0
+    text_len: int = len(text)
+    while cursor < text_len:
+        pos: int = text.find(marker, cursor)
+        if pos == -1:
+            out.append(text[cursor:])
+            break
+        marker_end: int = pos + len(marker)
+        out.append(text[cursor:marker_end])
+        window_end: int = min(text_len, marker_end + _TRAILING_CARD_SECRET_WINDOW_CHARS)
+        next_marker: int = text.find(marker, marker_end, window_end)
+        if next_marker != -1:
+            window_end = next_marker
+        window: str = text[marker_end:window_end]
+        out.append(_TRAILING_CARD_SECRET_RE.sub("[REDACTED]", window))
+        cursor = window_end
     return "".join(out)
 
 
 def _mask_sensitive_text(raw_text: str) -> str:
-    # Collapse all control characters and Unicode whitespace before masking so
-    # double spaces or non-breaking spaces cannot split patterns apart.
-    cleaned: str = _CONTROL_CHAR_RE.sub(" ", raw_text)
-    cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
+    cleaned: str = _normalize_text(raw_text)
+    if not cleaned:
+        return ""
+    cleaned = _convert_spoken_digits(cleaned)
     cleaned = _CARD_CANDIDATE_RE.sub(_mask_card_match, cleaned)
-    cleaned = _GROUPED_CARD_RE.sub("[REDACTED-NUMBER]", cleaned)
+    cleaned = _mask_trailing_card_secrets(cleaned)
     cleaned = _SSN_RE.sub("[REDACTED-SSN]", cleaned)
     cleaned = _LABELED_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
-    cleaned = _SPOKEN_DIGITS_RE.sub("[REDACTED-NUMBER]", cleaned)
     cleaned = _LONG_DIGITS_RE.sub("[REDACTED-DIGITS]", cleaned)
     return _WHITESPACE_RE.sub(" ", cleaned).strip()
 
@@ -138,6 +259,86 @@ def sanitize_escalation_reason(raw_reason: str) -> str:
     return _mask_sensitive_text(raw_reason)[:MAX_ESCALATION_REASON_LENGTH].strip()
 
 
+def _mask_cross_turn_user_cards(turns: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Mask card numbers split across up to 3 consecutive user turns."""
+    turn_spans: dict[int, list[tuple[int, int, str]]] = {}
+    for idx, turn in enumerate(turns):
+        if turn["author"] != "user":
+            continue
+        spans: list[tuple[int, int, str]] = []
+        for m in _CARD_CANDIDATE_RE.finditer(turn["text"]):
+            digits: str = "".join(_CARD_SEP_SPLIT_RE.split(m.group(0))[0::2])
+            if digits:
+                spans.append((m.start(), m.end(), digits))
+        if spans:
+            turn_spans[idx] = spans
+
+    # Walk contiguous runs of user turns that each contain digit groups.
+    replacements_by_turn: dict[int, list[tuple[int, int]]] = {}
+    idx: int = 0
+    total_turns: int = len(turns)
+    while idx < total_turns:
+        if idx not in turn_spans:
+            idx += 1
+            continue
+        run_end: int = idx
+        while run_end + 1 < total_turns and (run_end + 1) in turn_spans:
+            run_end += 1
+
+        # Flatten candidate spans in [idx..run_end] and check windows spanning 2..3 consecutive user turns.
+        flat: list[tuple[int, int, int, str]] = []
+        for t_idx in range(idx, run_end + 1):
+            for start, end, digits in turn_spans[t_idx]:
+                flat.append((t_idx, start, end, digits))
+
+        flat_idx: int = 0
+        while flat_idx < len(flat):
+            acc: str = ""
+            first_turn: int = flat[flat_idx][0]
+            best_end: int | None = None
+            for end_idx in range(flat_idx, len(flat)):
+                cur_turn: int = flat[end_idx][0]
+                if cur_turn - first_turn + 1 > _MAX_CROSS_TURN_USER_TURNS:
+                    break
+                acc += flat[end_idx][3]
+                if len(acc) > 19:
+                    break
+                if cur_turn > first_turn and 13 <= len(acc) <= 19 and _passes_luhn(acc):
+                    best_end = end_idx + 1
+                    break
+            if best_end is not None:
+                for k in range(flat_idx, best_end):
+                    t_k, s_k, e_k, _ = flat[k]
+                    replacements_by_turn.setdefault(t_k, []).append((s_k, e_k))
+                flat_idx = best_end
+            else:
+                flat_idx += 1
+
+        idx = run_end + 1
+
+    if not replacements_by_turn:
+        return turns
+
+    updated: list[dict[str, str]] = list(turns)
+    for t_idx, ranges in replacements_by_turn.items():
+        text: str = updated[t_idx]["text"]
+        pieces: list[str] = []
+        pos: int = 0
+        for s_pos, e_pos in sorted(ranges):
+            if s_pos < pos:
+                continue
+            pieces.append(text[pos:s_pos])
+            pieces.append("[REDACTED-CARD]")
+            pos = e_pos
+        pieces.append(text[pos:])
+        masked_text: str = _mask_trailing_card_secrets("".join(pieces))
+        updated[t_idx] = {
+            "author": updated[t_idx]["author"],
+            "text": _WHITESPACE_RE.sub(" ", masked_text).strip()[:MAX_ACT1_TURN_CHARS].strip(),
+        }
+    return updated
+
+
 def sanitize_act1_transcript(turns: list[dict[str, str]]) -> list[dict[str, str]]:
     """Filter, mask, and retain the most recent Act 1 transcript turns."""
     sanitized: list[dict[str, str]] = []
@@ -150,6 +351,7 @@ def sanitize_act1_transcript(turns: list[dict[str, str]]) -> list[dict[str, str]
             raw_author if raw_author in _ALLOWED_TRANSCRIPT_AUTHORS else "system"
         )
         sanitized.append({"author": cleaned_author, "text": cleaned_text})
+    sanitized = _mask_cross_turn_user_cards(sanitized)
     return sanitized[-MAX_ACT1_TRANSCRIPT_TURNS:]
 
 

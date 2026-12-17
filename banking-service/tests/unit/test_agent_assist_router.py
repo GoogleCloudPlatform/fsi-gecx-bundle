@@ -49,8 +49,9 @@ HA_PART: str = f"{CONV_NAME}/participants/ha-1"
 
 
 class _StubCompanionClient:
-    def __init__(self, fail_status: int) -> None:
+    def __init__(self, fail_status: int, recorded_turns: list[list[ConversationTurn]] | None = None) -> None:
         self.fail_status: int = fail_status
+        self.recorded_turns: list[list[ConversationTurn]] | None = recorded_turns
 
     def _maybe_fail(self, action: str) -> None:
         if self.fail_status >= 400:
@@ -60,6 +61,8 @@ class _StubCompanionClient:
         self, customer_id: str, crm_summary: str, prior_turns: list[ConversationTurn]
     ) -> CompanionProactiveState:
         self._maybe_fail("create conversation")
+        if self.recorded_turns is not None:
+            self.recorded_turns.append(list(prior_turns))
         return CompanionProactiveState(
             conversation_name=CONV_NAME,
             end_user_participant=EU_PART,
@@ -119,6 +122,7 @@ def _build_client(
     caller_token: ValidatedToken,
     enabled: bool,
     fail_status: int,
+    recorded_turns: list[list[ConversationTurn]] | None = None,
 ) -> tuple[TestClient, Session]:
     engine = create_db_engine(f"sqlite:///{tmp_path / 'router_test.db'}")
     User.__table__.create(bind=engine, checkfirst=True)
@@ -153,7 +157,7 @@ def _build_client(
     def _override_client(
         config: Annotated[AgentAssistRuntimeConfig, Depends(agent_assist.get_enabled_runtime_config)],
     ) -> _StubCompanionClient:
-        return _StubCompanionClient(fail_status)
+        return _StubCompanionClient(fail_status, recorded_turns)
 
     app.dependency_overrides[get_db] = _override_db
     app.dependency_overrides[get_current_user] = _override_user
@@ -352,3 +356,54 @@ def test_deployed_mode_runs_real_require_support_staff_overriding_only_get_curre
     )
     assert disabled_resp.status_code == 503
     assert disabled_resp.json()["detail"] == "Agent Assist is disabled."
+
+
+# Covers: Issue337-ReviewFollowup-BackfillTranscriptSanitization
+def test_start_sanitizes_client_and_db_backfill_transcripts_before_dialogflow(
+    tmp_path: Path,
+) -> None:
+    recorded_turns: list[list[ConversationTurn]] = []
+    client, db = _build_client(tmp_path, _staff_token(), True, 200, recorded_turns)
+    try:
+        esc = Escalation(
+            room_name="r-backfill",
+            customer_id="cust-backfill",
+            reason="help",
+            status="PENDING",
+            transcript=[
+                {"author": "user", "text": "my card number is 4111 1111"},
+                {"author": "user", "text": "1111 1111 and cvv is 731"},
+            ],
+        )
+        db.add(esc)
+        db.commit()
+
+        db_resp = client.post(
+            "/agent-assist/sessions/start",
+            json={"customer_id": "cust-backfill", "escalation_id": str(esc.id)},
+        )
+        assert db_resp.status_code == 200
+
+        client_resp = client.post(
+            "/agent-assist/sessions/start",
+            json={
+                "customer_id": "cust-backfill",
+                "transcript": [
+                    {"author": "user", "text": "4111, 1111, 1111, 1111"},
+                    {"author": "agent", "text": "Thanks, my pin is one two three four"},
+                ],
+            },
+        )
+        assert client_resp.status_code == 200
+
+        assert len(recorded_turns) == 2
+        assert [(t.role, t.text) for t in recorded_turns[0]] == [
+            ("END_USER", "my card number is [REDACTED-CARD]"),
+            ("END_USER", "[REDACTED-CARD] and cvv is [REDACTED]"),
+        ]
+        assert [(t.role, t.text) for t in recorded_turns[1]] == [
+            ("END_USER", "[REDACTED-CARD]"),
+            ("HUMAN_AGENT", "Thanks, my pin is [REDACTED]"),
+        ]
+    finally:
+        db.close()
