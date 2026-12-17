@@ -18,12 +18,10 @@ import React, { useState } from 'react';
 import {
   AlertCircle, CheckCircle2, Mic, Send, ShieldCheck, Sparkles, Zap,
 } from 'lucide-react';
-import { partitionCompanionGuidanceCards } from '../../utils/agentAssistHelpers.js';
+import { isNegativeMoney, partitionCompanionGuidanceCards } from '../../utils/agentAssistHelpers.js';
 
 function findLatestFeeTransaction(transactions = []) {
-  const negativeTxs = transactions.filter(
-    (tx) => (tx.amount_cents ?? tx.money?.amount_minor ?? 0) < 0
-  );
+  const negativeTxs = transactions.filter((tx) => isNegativeMoney(tx?.money));
   return (
     negativeTxs.find((tx) => String(tx.description || '').toLowerCase().includes('fee'))
     || negativeTxs[0]

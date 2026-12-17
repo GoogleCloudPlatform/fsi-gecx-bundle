@@ -9,12 +9,12 @@ When `enable_agent_assist = false` (the default), the backend Agent Assist route
 ## 1. Prerequisites
 
 - Deployed or local `banking-service`, `banking-ui`, AlloyDB, Firebase Auth, and LiveKit server.
-- Terraform credentials and IAM permissions to manage Dialogflow API, Pub/Sub, and Cloud Run services.
+- Terraform credentials and IAM permissions to manage Dialogflow API, Pub/Sub, and Cloud Run services. The operator running `scripts/01_00_sync_companion_agent.py` requires `roles/dialogflow.admin`, while the runtime Cloud Run service account uses `roles/dialogflow.agentAssistClient` (the predefined least-privilege role covering `dialogflow.conversationProfiles.get` and live conversation APIs).
 - A customer user account with an active credit card seeded with an active fraud alert (via `/admin/simulation`).
 - Two browser windows (or two laptops):
   - **Window A (Customer):** signed in on `/support/voice`
   - **Window B (Supervisor):** signed in with admin/support access on `/admin/support`
-- Optional for voice transcription: a Chromium-based browser with microphone access for Web Speech API (`SpeechRecognition`). If speech recognition is unavailable, `/admin/support` provides a built-in **Text Fallback** utterance form.
+- Optional for live voice transcription: a Chromium-based browser (such as Google Chrome) with microphone access for Web Speech API (`SpeechRecognition`), which streams browser speech audio to Google's speech recognition service. Firefox does not support `SpeechRecognition`; use the built-in Manual Utterance Fallback bar in `/admin/support` when speech recognition is unavailable or undesired.
 
 ---
 
@@ -63,7 +63,7 @@ Copy the printed `ConversationProfile` resource name (for example `projects/<you
 agent_assist_conversation_profile_id = "projects/<your-gcp-project-id>/locations/global/conversationProfiles/<profile-id>"
 ```
 
-Re-run `terraform apply -var-file=./terraform.tfvars` (and redeploy `banking-service` and `banking-ui` if needed) so both services receive `ENABLE_AGENT_ASSIST=true`.
+Re-run `terraform apply -var-file=./terraform.tfvars` (and redeploy `banking-service` and `banking-ui` if needed) so `banking-service` receives `ENABLE_AGENT_ASSIST=true` and `banking-ui` receives `VITE_ENABLE_AGENT_ASSIST=true`.
 
 ---
 
@@ -89,7 +89,7 @@ Re-run `terraform apply -var-file=./terraform.tfvars` (and redeploy `banking-ser
 4. **Co-Browsing Highlight, Regulation E Disclosure & Card Freeze:**
    - In the bottom-left **Co-Browsing Control Panel**, click **Highlight** on the suspicious charges to walk through them live on **Window A**'s Statement Ledger.
    - Speak into either microphone (or use the compact manual utterance bar at the bottom of the Companion sidebar) as the customer confirms the charges are unauthorized.
-   - **Agent Assist Companion** surfaces the **Regulation E (`12 CFR Part 1005`)** zero-liability guidance, a **Suggested Response** cue, and the **`Confirm & Freeze Card`** button under **Recommended Action**.
-   - Deliver the Regulation E disclosure and click **`Confirm & Freeze Card`**.
-   - **Expected behavior:** `banking-service` updates the card status in AlloyDB to `BLOCKED`, the button transitions to an emerald **`EXECUTED`** state, and LiveKit DataChannel broadcasts `CARD_STATUS_LOCK`, flipping the customer's card visual in **Window A** to **`CARD FROZEN`** in real time.
+   - **Agent Assist Companion** surfaces the **Regulation E (`12 CFR Part 1005`)** zero-liability guidance and a **Suggested Response** cue. When Dialogflow returns a matching SOP `displayTitle`, the **Recommended Action** section activates **`Confirm & Freeze Card`**; otherwise, the specialist follows the Companion guidance and clicks **Freeze Credit Card** directly in **Supervisor Quick Actions**.
+   - Deliver the Regulation E disclosure and execute the card freeze (either via **`Confirm & Freeze Card`** in **Recommended Action** or **Freeze Credit Card** in **Supervisor Quick Actions**).
+   - **Expected behavior:** `banking-service` updates the card status in AlloyDB to `BLOCKED` (turning **Recommended Action** to emerald **`EXECUTED`** when triggered from the Companion card), and LiveKit DataChannel broadcasts `CARD_STATUS_LOCK`, flipping the customer's card visual in **Window A** to **`CARD FROZEN`** in real time.
 5. Click **Disconnect Session** in **Window B** to close the LiveKit room and complete both the escalation record and the Agent Assist conversation.

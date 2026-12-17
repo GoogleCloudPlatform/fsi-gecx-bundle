@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 
+import { formatMoney } from './money.js';
+import { formatVoiceLedgerAmount } from './voiceLedger.js';
+
 const HITL_ACTION_SPECS = Object.freeze({
   freeze_card: Object.freeze({
     key: 'freeze_card',
@@ -126,4 +129,30 @@ export function partitionCompanionGuidanceCards(cards = []) {
   }
 
   return { guidanceCards, actionCards };
+}
+
+export function isNegativeMoney(money) {
+  return Boolean(money && Number.isSafeInteger(money.amount_minor) && money.amount_minor < 0);
+}
+
+export function formatSafeMoney(money, locale = 'en-US') {
+  if (money == null) return '—';
+  try {
+    return formatMoney(money, locale);
+  } catch {
+    return '—';
+  }
+}
+
+export function formatSafeLedgerAmount(money, locale = 'en-US') {
+  if (money == null) return '—';
+  try {
+    return formatVoiceLedgerAmount(money, locale);
+  } catch {
+    return '—';
+  }
+}
+
+export function isAttemptCurrent(currentId, capturedId, isMounted) {
+  return Boolean(isMounted && currentId === capturedId);
 }

@@ -18,7 +18,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Room, RoomEvent } from 'livekit-client';
 import useBrowserSpeechRecognition from './useBrowserSpeechRecognition.js';
 import { abandonEscalation } from '../utils/agentAssistApi.js';
-import { appendLiveTranscriptEntry } from '../utils/agentAssistHelpers.js';
+import { appendLiveTranscriptEntry, isAttemptCurrent } from '../utils/agentAssistHelpers.js';
 import { DataChannelEvent } from '../utils/constants.js';
 import { microphoneConstraints, microphoneErrorMessage } from '../utils/gecxAudio.js';
 import { mergeGecxTranscript } from '../utils/gecxTranscript.js';
@@ -33,14 +33,19 @@ export default function useGecxEscalationHandoff({
   roomRef, cleanupGecxSession, selectedAudioInputId, micEnabled, voiceLocale, voiceLocaleRef,
   setIsConnected, setIsConnecting, setIsHumanAgentActive, setHumanAgentName, setTranscripts,
   setErrorMessage, setCreditLimit, setAvailableCredit, setClearedBalance, setHighlightedTxId,
-  refreshCreditCardData, handleOperationalVoiceEvent, startDisconnectCountdown, onHandoffEnd,
+  refreshCreditCardData, handleOperationalVoiceEvent,
 }) {
   const [isHandoffActive, setIsHandoffActive] = useState(false);
   const [isHumanJoined, setIsHumanJoined] = useState(false);
+  const [handoffSignal, setHandoffSignal] = useState(null);
+  const handoffSignalSeqRef = useRef(0);
   const humanJoinedRef = useRef(false);
   const activeEscalationIdRef = useRef(null);
   const leaveTimerRef = useRef(null);
+  const highlightTimerRef = useRef(null);
   const isConnectingHandoffRef = useRef(false);
+  const handoffAttemptRef = useRef(0);
+  const isMountedRef = useRef(true);
   const micEnabledRef = useRef(micEnabled);
   const selectedAudioInputIdRef = useRef(selectedAudioInputId);
 
@@ -49,21 +54,58 @@ export default function useGecxEscalationHandoff({
     selectedAudioInputIdRef.current = selectedAudioInputId;
   }, [micEnabled, selectedAudioInputId]);
 
-  const resetHandoffState = useCallback(() => {
+  const clearTimers = useCallback(() => {
     if (leaveTimerRef.current) {
       window.clearTimeout(leaveTimerRef.current);
       leaveTimerRef.current = null;
     }
+    if (highlightTimerRef.current) {
+      window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+  }, []);
+
+  const abandonPendingEscalationIfUnjoined = useCallback(() => {
+    const id = activeEscalationIdRef.current;
+    const joined = humanJoinedRef.current;
+    activeEscalationIdRef.current = null;
+    if (!id || joined) return;
+    abandonEscalation(id).catch((err) => console.warn('Failed to abandon escalation:', err));
+  }, []);
+
+  const resetHandoffState = useCallback(({ abandonIfPending = false } = {}) => {
+    handoffAttemptRef.current += 1;
+    clearTimers();
+    if (abandonIfPending) abandonPendingEscalationIfUnjoined();
     humanJoinedRef.current = false;
     activeEscalationIdRef.current = null;
     isConnectingHandoffRef.current = false;
-    setIsHumanJoined(false);
-    setIsHandoffActive(false);
-  }, []);
+    if (isMountedRef.current) {
+      setIsHumanJoined(false);
+      setIsHandoffActive(false);
+      setHandoffSignal(null);
+      setIsConnecting(false);
+    }
+  }, [abandonPendingEscalationIfUnjoined, clearTimers, setIsConnecting]);
 
-  useEffect(() => () => { if (leaveTimerRef.current) window.clearTimeout(leaveTimerRef.current); }, []);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      handoffAttemptRef.current += 1;
+      clearTimers();
+      abandonPendingEscalationIfUnjoined();
+      const activeRoom = roomRef.current;
+      if (activeRoom) {
+        activeRoom.removeAllListeners?.();
+        try { activeRoom.disconnect(); } catch { /* Ignore disconnect errors during unmount. */ }
+        roomRef.current = null;
+      }
+    };
+  }, [abandonPendingEscalationIfUnjoined, clearTimers, roomRef]);
 
   const handleFinalCustomerSpeech = useCallback((text) => {
+    if (!isMountedRef.current) return;
     setTranscripts((prev) => appendLiveTranscriptEntry(prev, 'user', text));
     const room = roomRef.current;
     if (!room?.localParticipant) return;
@@ -79,13 +121,28 @@ export default function useGecxEscalationHandoff({
     onFinalTranscript: handleFinalCustomerSpeech,
   });
 
-  const connectToHandoffRoom = useCallback(async (payload) => {
+  const cleanupStaleRoom = useCallback((room) => {
+    if (room) {
+      room.removeAllListeners?.();
+      room.localParticipant?.setMicrophoneEnabled?.(false).catch(() => {});
+      try { room.disconnect(); } catch { /* Ignore disconnect errors during stale cleanup. */ }
+      if (roomRef.current === room) roomRef.current = null;
+    }
+    abandonPendingEscalationIfUnjoined();
+  }, [abandonPendingEscalationIfUnjoined, roomRef]);
+
+  const connectToHandoffRoom = useCallback(async (payload, attemptId) => {
+    const isCurrent = () => isAttemptCurrent(handoffAttemptRef.current, attemptId, isMountedRef.current);
+    if (!isCurrent()) {
+      abandonPendingEscalationIfUnjoined();
+      return;
+    }
     let room = null;
     try {
       room = new Room({ adaptiveStream: true, dynacast: true });
       roomRef.current = room;
       const markHumanJoined = (participant) => {
-        if (!participant?.identity?.startsWith('agent-human') || humanJoinedRef.current) return;
+        if (!isCurrent() || !participant?.identity?.startsWith('agent-human') || humanJoinedRef.current) return;
         humanJoinedRef.current = true;
         setIsHumanJoined(true);
         setIsHumanAgentActive(true);
@@ -94,18 +151,20 @@ export default function useGecxEscalationHandoff({
         setTranscripts((prev) => [...prev, { author: 'system', text: `Representative ${friendlyName} joined the session.` }]);
       };
 
-      room.on(RoomEvent.TrackSubscribed, (track) => { if (track.kind === 'audio') document.body.appendChild(track.attach()); });
+      room.on(RoomEvent.TrackSubscribed, (track) => { if (isCurrent() && track.kind === 'audio') document.body.appendChild(track.attach()); });
       room.on(RoomEvent.TrackUnsubscribed, (track) => { track.detach().forEach((el) => el.remove()); });
       room.on(RoomEvent.ParticipantConnected, markHumanJoined);
       room.on(RoomEvent.ParticipantDisconnected, (participant) => {
-        if (!participant?.identity?.startsWith('agent-human')) return;
+        if (!isCurrent() || !participant?.identity?.startsWith('agent-human')) return;
         setIsHumanJoined(false);
         setIsHumanAgentActive(false);
         setTranscripts((prev) => [...prev, { author: 'system', text: 'Representative left. Session closing...' }]);
-        leaveTimerRef.current = window.setTimeout(() => onHandoffEnd?.(), 3000);
+        leaveTimerRef.current = window.setTimeout(() => {
+          if (isCurrent()) setHandoffSignal({ type: 'end', seq: ++handoffSignalSeqRef.current });
+        }, 3000);
       });
       room.on(RoomEvent.DataReceived, (data) => {
-        if (roomRef.current !== room) return;
+        if (!isCurrent() || roomRef.current !== room) return;
         try {
           const event = JSON.parse(new TextDecoder().decode(data));
           if (handleOperationalVoiceEvent(event)) return;
@@ -121,11 +180,15 @@ export default function useGecxEscalationHandoff({
             refreshCreditCardData().catch(console.error);
             setTranscripts((prev) => [...prev, { author: 'system', text: 'LEDGER UPDATE: Late fee reversed. Available credit adjusted.' }]);
           } else if (event.type === DataChannelEvent.HIGHLIGHT_TRANSACTION && typeof event.id === 'string' && /^[a-zA-Z0-9\-_]{8,64}$/.test(event.id)) {
+            if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
             setHighlightedTxId(event.id);
             setTranscripts((prev) => [...prev, { author: 'system', text: 'Representative highlighted a transaction.' }]);
-            window.setTimeout(() => setHighlightedTxId(null), 4000);
+            highlightTimerRef.current = window.setTimeout(() => {
+              highlightTimerRef.current = null;
+              if (isMountedRef.current) setHighlightedTxId(null);
+            }, 4000);
           } else if (event.type === DataChannelEvent.SESSION_END) {
-            startDisconnectCountdown();
+            setHandoffSignal({ type: 'countdown', seq: ++handoffSignalSeqRef.current });
           } else if (event.type === DataChannelEvent.TRANSCRIPT) {
             setTranscripts((prev) => mergeGecxTranscript(prev, event));
           }
@@ -134,12 +197,9 @@ export default function useGecxEscalationHandoff({
         }
       });
       room.on(RoomEvent.Disconnected, () => {
-        const escalationId = activeEscalationIdRef.current;
-        const joined = humanJoinedRef.current;
+        if (!isCurrent()) return;
+        abandonPendingEscalationIfUnjoined();
         resetHandoffState();
-        if (!joined && escalationId) {
-          abandonEscalation(escalationId).catch((err) => console.warn('Failed to abandon escalation:', err));
-        }
         setIsConnected(false);
         setIsHumanAgentActive(false);
         setHumanAgentName('');
@@ -147,46 +207,52 @@ export default function useGecxEscalationHandoff({
       });
 
       await room.connect(window.env?.LIVEKIT_URL || 'ws://localhost:7880', payload.livekit_token);
+      if (!isCurrent()) { cleanupStaleRoom(room); return; }
       for (const participant of room.remoteParticipants.values()) markHumanJoined(participant);
       await room.localParticipant.setMicrophoneEnabled(
         micEnabledRef.current,
         microphoneConstraints(selectedAudioInputIdRef.current).audio,
       );
+      if (!isCurrent()) { cleanupStaleRoom(room); return; }
       setIsConnected(true);
     } catch (err) {
       console.error('Failed to connect to LiveKit handoff room:', err);
-      setErrorMessage(microphoneErrorMessage(err));
-      if (room) {
-        try { room.disconnect(); } catch { /* Ignore disconnect errors during cleanup. */ }
-        if (roomRef.current === room) roomRef.current = null;
-      }
-      if (activeEscalationIdRef.current && !humanJoinedRef.current) {
-        abandonEscalation(activeEscalationIdRef.current).catch((abandonErr) => {
-          console.warn('Failed to abandon escalation:', abandonErr);
-        });
-      }
-      resetHandoffState();
+      if (isCurrent()) setErrorMessage(microphoneErrorMessage(err));
+      cleanupStaleRoom(room);
+      if (isCurrent()) resetHandoffState();
     } finally {
-      isConnectingHandoffRef.current = false;
-      setIsConnecting(false);
+      if (isCurrent()) {
+        isConnectingHandoffRef.current = false;
+        setIsConnecting(false);
+      }
     }
   }, [
-    handleOperationalVoiceEvent, onHandoffEnd, refreshCreditCardData, resetHandoffState,
-    roomRef, setAvailableCredit, setClearedBalance, setCreditLimit, setErrorMessage,
-    setHighlightedTxId, setHumanAgentName, setIsConnected, setIsConnecting,
-    setIsHumanAgentActive, setTranscripts, startDisconnectCountdown, voiceLocaleRef,
+    abandonPendingEscalationIfUnjoined, cleanupStaleRoom, handleOperationalVoiceEvent,
+    refreshCreditCardData, resetHandoffState, roomRef, setAvailableCredit, setClearedBalance,
+    setCreditLimit, setErrorMessage, setHighlightedTxId, setHumanAgentName, setIsConnected,
+    setIsConnecting, setIsHumanAgentActive, setTranscripts, voiceLocaleRef,
   ]);
 
   const handleGecxEscalation = useCallback((payload) => {
     if (isConnectingHandoffRef.current || !payload?.livekit_token || !payload?.room_name) return;
+    const attemptId = ++handoffAttemptRef.current;
     isConnectingHandoffRef.current = true;
     humanJoinedRef.current = false;
     activeEscalationIdRef.current = payload.escalation_id || null;
     setIsHandoffActive(true);
     setIsConnecting(true);
     setTranscripts((prev) => [...prev, { author: 'system', text: 'Transferring you to a human specialist... Waiting for representative to join.' }]);
-    cleanupGecxSession({ drainPlayout: true, onDrained: () => { void connectToHandoffRoom(payload); } });
-  }, [cleanupGecxSession, connectToHandoffRoom, setIsConnecting, setTranscripts]);
+    cleanupGecxSession({
+      drainPlayout: true,
+      onDrained: () => {
+        if (!isAttemptCurrent(handoffAttemptRef.current, attemptId, isMountedRef.current)) {
+          abandonPendingEscalationIfUnjoined();
+          return;
+        }
+        void connectToHandoffRoom(payload, attemptId);
+      },
+    });
+  }, [abandonPendingEscalationIfUnjoined, cleanupGecxSession, connectToHandoffRoom, setIsConnecting, setTranscripts]);
 
-  return { isHandoffActive, speechStatus, handleGecxEscalation, resetHandoffState };
+  return { isHandoffActive, speechStatus, handleGecxEscalation, resetHandoffState, handoffSignal };
 }

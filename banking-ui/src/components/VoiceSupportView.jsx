@@ -657,61 +657,6 @@ export default function VoiceSupportView({ customerProfile }) {
     finishAudioCleanup();
   }, [stopPlayoutQueue]);
 
-  const endConsultation = useCallback(() => {
-    if (engine === 'gecx') {
-      cleanupGecxSession();
-    }
-    if (disconnectTimerRef.current) {
-      clearTimeout(disconnectTimerRef.current);
-      disconnectTimerRef.current = null;
-    }
-    if (roomRef.current) {
-      try {
-        roomRef.current.disconnect();
-      } catch (err) {
-        console.error("Error disconnecting room:", err);
-      }
-      roomRef.current = null;
-    }
-    const container = document.getElementById("avatar-video-container");
-    if (container) {
-      container.innerHTML = "";
-    }
-    setIsConnected(false);
-    setConsultationLocale('');
-    setIsHumanAgentActive(false);
-    setWarningMessage('');
-    setAgentVideoTrack(null);
-    setVideoLoaded(false);
-    setAgentMode(null);
-    setGuidanceSnapshot(null);
-    setProposalTraceAllowed(false);
-    setProposalTraceSessionId(null);
-    setProposalTraces([]);
-    setProposalRuntimeStatuses({});
-    if (typedAckTimerRef.current) {
-      clearTimeout(typedAckTimerRef.current);
-      typedAckTimerRef.current = null;
-    }
-    pendingTypedMessageIdRef.current = null;
-    retryTypedMessageIdRef.current = null;
-    setPendingTypedMessageId(null);
-    setTypedInputError('');
-  }, [engine, cleanupGecxSession]);
-
-  const startDisconnectCountdown = useCallback(() => {
-    if (disconnectTimerRef.current) return; // already scheduled
-    if (engine === 'gecx' && !roomRef.current) {
-      setTranscripts(prev => [...prev, { author: 'system', text: 'Consultation complete.' }]);
-      cleanupGecxSession({ drainPlayout: true });
-      return;
-    }
-    setTranscripts(prev => [...prev, { author: 'system', text: 'Consultation complete. Disconnecting in 5 seconds...' }]);
-    disconnectTimerRef.current = setTimeout(() => {
-      endConsultation();
-    }, 5000);
-  }, [cleanupGecxSession, endConsultation, engine]);
-
   const refreshCreditCardData = useCallback(async () => {
     setAccountLoadState('loading');
     setCardStatus(null);
@@ -916,9 +861,7 @@ export default function VoiceSupportView({ customerProfile }) {
   // Cleanup LiveKit room and GECX WebSocket on unmount
   useEffect(() => {
     return () => {
-      if (roomRef.current) {
-        roomRef.current.disconnect();
-      }
+      if (roomRef.current) { roomRef.current.removeAllListeners?.(); roomRef.current.disconnect(); }
       cleanupGecxSession();
     };
   }, [cleanupGecxSession]);
@@ -1146,13 +1089,60 @@ export default function VoiceSupportView({ customerProfile }) {
     nextPlayoutTimeRef.current = playTime + audioBuffer.duration;
   };
 
-  const { handleGecxEscalation } = useGecxEscalationHandoff({
+  const { handleGecxEscalation, resetHandoffState, handoffSignal } = useGecxEscalationHandoff({
     roomRef, cleanupGecxSession, selectedAudioInputId, micEnabled, voiceLocale, voiceLocaleRef,
     setIsConnected, setIsConnecting, setIsHumanAgentActive, setHumanAgentName,
     setTranscripts, setErrorMessage, setCreditLimit, setAvailableCredit,
-    setClearedBalance, setHighlightedTxId, refreshCreditCardData,
-    handleOperationalVoiceEvent, startDisconnectCountdown, onHandoffEnd: endConsultation,
+    setClearedBalance, setHighlightedTxId, refreshCreditCardData, handleOperationalVoiceEvent,
   });
+
+  const endConsultation = useCallback(() => {
+    if (engine === 'gecx') cleanupGecxSession();
+    resetHandoffState({ abandonIfPending: true });
+    if (disconnectTimerRef.current) { clearTimeout(disconnectTimerRef.current); disconnectTimerRef.current = null; }
+    if (roomRef.current) {
+      try { roomRef.current.disconnect(); } catch (err) { console.error("Error disconnecting room:", err); }
+      roomRef.current = null;
+    }
+    const container = document.getElementById("avatar-video-container");
+    if (container) container.innerHTML = "";
+    setIsConnected(false);
+    setConsultationLocale('');
+    setIsHumanAgentActive(false);
+    setWarningMessage('');
+    setAgentVideoTrack(null);
+    setVideoLoaded(false);
+    setAgentMode(null);
+    setGuidanceSnapshot(null);
+    setProposalTraceAllowed(false);
+    setProposalTraceSessionId(null);
+    setProposalTraces([]);
+    setProposalRuntimeStatuses({});
+    if (typedAckTimerRef.current) { clearTimeout(typedAckTimerRef.current); typedAckTimerRef.current = null; }
+    pendingTypedMessageIdRef.current = null;
+    retryTypedMessageIdRef.current = null;
+    setPendingTypedMessageId(null);
+    setTypedInputError('');
+  }, [engine, cleanupGecxSession, resetHandoffState]);
+
+  const startDisconnectCountdown = useCallback(() => {
+    if (disconnectTimerRef.current) return; // already scheduled
+    if (engine === 'gecx' && !roomRef.current) {
+      setTranscripts(prev => [...prev, { author: 'system', text: 'Consultation complete.' }]);
+      cleanupGecxSession({ drainPlayout: true });
+      return;
+    }
+    setTranscripts(prev => [...prev, { author: 'system', text: 'Consultation complete. Disconnecting in 5 seconds...' }]);
+    disconnectTimerRef.current = setTimeout(endConsultation, 5000);
+  }, [cleanupGecxSession, endConsultation, engine]);
+
+  const handledSignalSeqRef = useRef(0);
+  useEffect(() => {
+    if (!handoffSignal || handoffSignal.seq === handledSignalSeqRef.current) return;
+    handledSignalSeqRef.current = handoffSignal.seq;
+    if (handoffSignal.type === 'end') endConsultation();
+    else if (handoffSignal.type === 'countdown') startDisconnectCountdown();
+  }, [handoffSignal, endConsultation, startDisconnectCountdown]);
 
   const handleGecxControlMessage = useCallback((payload) => {
     recordDiagnosticEvent(payload);

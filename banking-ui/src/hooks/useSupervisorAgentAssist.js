@@ -21,7 +21,7 @@ import {
   sendAgentAssistUtterance, startAgentAssistSession,
 } from '../utils/agentAssistApi.js';
 import {
-  appendLiveTranscriptEntry, isAgentAssistUiEnabled,
+  appendLiveTranscriptEntry, isAgentAssistUiEnabled, isAttemptCurrent,
   mergeCompanionGuidanceCards, mergeCompanionProactiveState,
 } from '../utils/agentAssistHelpers.js';
 import { DataChannelEvent } from '../utils/constants.js';
@@ -36,11 +36,28 @@ export default function useSupervisorAgentAssist({ selectedEscalation, isConnect
   const [executedActions, setExecutedActions] = useState(() => new Set());
   const agentAssistEnabledRef = useRef(false);
   const companionStateRef = useRef(null);
+  const sessionAttemptRef = useRef(0);
+  const isMountedRef = useRef(true);
 
   useEffect(() => {
     agentAssistEnabledRef.current = agentAssistEnabled;
     companionStateRef.current = companionState;
   }, [agentAssistEnabled, companionState]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      sessionAttemptRef.current += 1;
+      const conversationName = companionStateRef.current?.conversation_name;
+      companionStateRef.current = null;
+      if (conversationName) {
+        completeAgentAssistSession({ conversation_name: conversationName }).catch((err) => {
+          console.error('Failed to complete Agent Assist session on unmount:', err);
+        });
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!isAgentAssistUiEnabled(typeof window !== 'undefined' ? window.env : undefined)) {
@@ -49,8 +66,8 @@ export default function useSupervisorAgentAssist({ selectedEscalation, isConnect
     }
     let cancelled = false;
     getAgentAssistStatus()
-      .then((res) => { if (!cancelled) setAgentAssistEnabled(res?.enabled === true); })
-      .catch(() => { if (!cancelled) setAgentAssistEnabled(false); });
+      .then((res) => { if (!cancelled && isMountedRef.current) setAgentAssistEnabled(res?.enabled === true); })
+      .catch(() => { if (!cancelled && isMountedRef.current) setAgentAssistEnabled(false); });
     return () => { cancelled = true; };
   }, []);
 
@@ -66,6 +83,7 @@ export default function useSupervisorAgentAssist({ selectedEscalation, isConnect
     if (!agentAssistEnabledRef.current || !state?.conversation_name) return;
     const participantName = participantRole === 'END_USER' ? state.end_user_participant : state.human_agent_participant;
     if (!participantName) return;
+    const attemptId = sessionAttemptRef.current;
     try {
       const updated = await sendAgentAssistUtterance({
         conversation_name: state.conversation_name,
@@ -73,8 +91,12 @@ export default function useSupervisorAgentAssist({ selectedEscalation, isConnect
         participant_role: participantRole,
         text,
       });
-      setCompanionState((prev) => mergeCompanionProactiveState(prev, updated));
+      if (!isAttemptCurrent(sessionAttemptRef.current, attemptId, isMountedRef.current)) return;
+      setCompanionState((prev) => (
+        prev?.conversation_name === state.conversation_name ? mergeCompanionProactiveState(prev, updated) : prev
+      ));
     } catch (err) {
+      if (!isAttemptCurrent(sessionAttemptRef.current, attemptId, isMountedRef.current)) return;
       console.error('Failed to send utterance to Agent Assist:', err);
       setAssistError(err?.response?.data?.detail || 'Failed to sync utterance with Agent Assist.');
     }
@@ -90,6 +112,7 @@ export default function useSupervisorAgentAssist({ selectedEscalation, isConnect
   }, [roomRef]);
 
   const handleSupervisorSpeech = useCallback((text) => {
+    if (!isMountedRef.current) return;
     const trimmed = text.trim();
     if (!trimmed) return;
     setLiveTranscript((prev) => appendLiveTranscriptEntry(prev, 'human_agent', trimmed));
@@ -105,6 +128,7 @@ export default function useSupervisorAgentAssist({ selectedEscalation, isConnect
 
   const startAssistForEscalation = useCallback(async (esc) => {
     if (!agentAssistEnabledRef.current || !esc) return;
+    const attemptId = ++sessionAttemptRef.current;
     setIsStartingAssist(true);
     setAssistError('');
     setExecutedActions(new Set());
@@ -115,6 +139,14 @@ export default function useSupervisorAgentAssist({ selectedEscalation, isConnect
         reason: esc.reason || 'Human specialist takeover requested',
         transcript: Array.isArray(esc.transcript) ? esc.transcript : [],
       });
+      if (!isAttemptCurrent(sessionAttemptRef.current, attemptId, isMountedRef.current)) {
+        if (started?.conversation_name) {
+          completeAgentAssistSession({ conversation_name: started.conversation_name }).catch((err) => {
+            console.error('Failed to complete stale Agent Assist session:', err);
+          });
+        }
+        return;
+      }
       const initial = {
         ...started,
         guidance_cards: mergeCompanionGuidanceCards([], started?.guidance_cards || []),
@@ -123,14 +155,18 @@ export default function useSupervisorAgentAssist({ selectedEscalation, isConnect
       companionStateRef.current = initial;
       setCompanionState(initial);
     } catch (err) {
+      if (!isAttemptCurrent(sessionAttemptRef.current, attemptId, isMountedRef.current)) return;
       console.error('Failed to start Agent Assist session:', err);
       setAssistError(err?.response?.data?.detail || 'Unable to start Agent Assist session.');
     } finally {
-      setIsStartingAssist(false);
+      if (isAttemptCurrent(sessionAttemptRef.current, attemptId, isMountedRef.current)) {
+        setIsStartingAssist(false);
+      }
     }
   }, []);
 
   const handleRemoteDataPacket = useCallback((payload) => {
+    if (!isMountedRef.current) return;
     try {
       const event = JSON.parse(new TextDecoder().decode(payload));
       if (event?.type === DataChannelEvent.TRANSCRIPT && event?.author === 'user' && typeof event?.text === 'string') {
@@ -158,6 +194,7 @@ export default function useSupervisorAgentAssist({ selectedEscalation, isConnect
   useEffect(() => {
     if (!isConnected || !agentAssistEnabled || !activeConversationName) return undefined;
     let cancelled = false;
+    const attemptId = sessionAttemptRef.current;
     const poll = async () => {
       try {
         const data = await pollAgentAssistSession({
@@ -165,9 +202,15 @@ export default function useSupervisorAgentAssist({ selectedEscalation, isConnect
           end_user_participant: activeEndUserParticipant,
           human_agent_participant: activeHumanAgentParticipant,
         });
-        if (!cancelled) setCompanionState((prev) => mergeCompanionProactiveState(prev, data));
+        if (!cancelled && isAttemptCurrent(sessionAttemptRef.current, attemptId, isMountedRef.current)) {
+          setCompanionState((prev) => (
+            prev?.conversation_name === activeConversationName ? mergeCompanionProactiveState(prev, data) : prev
+          ));
+        }
       } catch (err) {
-        if (!cancelled) console.error('Failed to poll Agent Assist session:', err);
+        if (!cancelled && isAttemptCurrent(sessionAttemptRef.current, attemptId, isMountedRef.current)) {
+          console.error('Failed to poll Agent Assist session:', err);
+        }
       }
     };
     const timer = window.setInterval(() => { void poll(); }, 3000);
@@ -175,9 +218,11 @@ export default function useSupervisorAgentAssist({ selectedEscalation, isConnect
   }, [activeConversationName, activeEndUserParticipant, activeHumanAgentParticipant, agentAssistEnabled, isConnected]);
 
   const completeAssistSession = useCallback(() => {
+    sessionAttemptRef.current += 1;
     const conversationName = companionStateRef.current?.conversation_name;
     companionStateRef.current = null;
     setCompanionState(null);
+    setIsStartingAssist(false);
     setPreEscalationCount(0);
     setExecutedActions(new Set());
     setAssistError('');

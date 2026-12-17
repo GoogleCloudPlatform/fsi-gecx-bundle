@@ -169,3 +169,33 @@ test('partitionCompanionGuidanceCards separates guidance cards and deduplicated 
   assert.equal(actionCards[0].suggested_action_key, 'freeze_card');
   assert.equal(actionCards[0].actionSpec.label, 'Confirm & Freeze Card');
 });
+
+// Covers: PR335-MustFix1-SafeCanonicalMoneyAndNegativeFee
+test('safe Money helpers format canonical Money and never throw on malformed values', async () => {
+  const {
+    formatSafeLedgerAmount,
+    formatSafeMoney,
+    isNegativeMoney,
+  } = await import('../src/utils/agentAssistHelpers.js');
+
+  assert.equal(formatSafeMoney({ amount_minor: 1100000, currency_code: 'USD' }), '$11,000.00');
+  assert.equal(formatSafeMoney(null), '—');
+  assert.equal(formatSafeMoney({}), '—');
+  assert.equal(formatSafeMoney({ amount_minor: 100, currency_code: 'ZZZ' }), '—');
+
+  assert.equal(formatSafeLedgerAmount({ amount_minor: -2900, currency_code: 'USD' }), '$29.00');
+  assert.equal(formatSafeLedgerAmount({ amount_minor: 22338, currency_code: 'USD' }), '$223.38');
+  assert.equal(formatSafeLedgerAmount({}), '—');
+
+  assert.equal(isNegativeMoney({ amount_minor: -2900, currency_code: 'USD' }), true);
+  assert.equal(isNegativeMoney({ amount_minor: 22338, currency_code: 'USD' }), false);
+  assert.equal(isNegativeMoney(null), false);
+});
+
+// Covers: PR335-MustFix2And3-AttemptTokenGuard
+test('isAttemptCurrent returns true only when mounted and attempt token matches', async () => {
+  const { isAttemptCurrent } = await import('../src/utils/agentAssistHelpers.js');
+  assert.equal(isAttemptCurrent(3, 3, true), true);
+  assert.equal(isAttemptCurrent(4, 3, true), false);
+  assert.equal(isAttemptCurrent(3, 3, false), false);
+});

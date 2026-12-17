@@ -17,6 +17,11 @@
 import React from 'react';
 import { MousePointerClick, Sparkles } from 'lucide-react';
 import AnalyticsButton from '../AnalyticsButton.jsx';
+import {
+  formatSafeLedgerAmount,
+  formatSafeMoney,
+  isNegativeMoney,
+} from '../../utils/agentAssistHelpers.js';
 
 export function CoBrowseControlPanel({
   isConnected,
@@ -62,7 +67,7 @@ export function CoBrowseControlPanel({
                 <div className="max-w-[65%]">
                   <p className="font-semibold text-[11px] truncate">{tx.description}</p>
                   <span className="text-[9px] text-slate-400 dark:text-slate-500">
-                    ${Math.abs(tx.amount_cents / 100).toFixed(2)}
+                    {formatSafeLedgerAmount(tx?.money)}
                   </span>
                 </div>
                 <div className="flex gap-1.5 shrink-0">
@@ -74,7 +79,7 @@ export function CoBrowseControlPanel({
                     <MousePointerClick size={12} className="text-yellow-500 dark:text-yellow-400" />
                     Highlight
                   </AnalyticsButton>
-                  {tx.amount_cents < 0 && (
+                  {isNegativeMoney(tx?.money) && (
                     <AnalyticsButton
                       analyticsId="agent_support_dashboard_reverse_charge"
                       onClick={() => onReverseFee(tx.id)}
@@ -138,7 +143,7 @@ export function SupervisorQuickActions({
             <p className="text-[10px] text-slate-500 dark:text-slate-400 mt-1">
               Current Limit:{' '}
               <span className="font-mono font-bold text-indigo-600 dark:text-indigo-400">
-                ${customerAccount ? (customerAccount.credit_limit_cents / 100).toFixed(2) : '0.00'}
+                {formatSafeMoney(customerAccount?.credit_limit ?? null)}
               </span>
             </p>
           </div>
