@@ -85,8 +85,6 @@ def build_conversation_profile_payload(
     return {
         "displayName": display_name,
         "languageCode": "en-US",
-        "notificationConfig": notification_cfg,
-        "newMessageEventNotificationConfig": notification_cfg,
         "humanAgentAssistantConfig": {
             "notificationConfig": notification_cfg,
             "humanAgentSuggestionConfig": {"companionAgent": companion_agent_name},

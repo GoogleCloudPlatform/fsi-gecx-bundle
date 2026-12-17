@@ -283,6 +283,12 @@ def test_sync_script_builds_guidance_only_companion_payload() -> None:
         "projects/demo-bank-project/locations/global/companionAgents/comp-fsi-fraud-assist",
     )
     assert profile_payload["displayName"] == "Nova Horizon Fraud Agent Assist Profile"
+    assert "notificationConfig" not in profile_payload
+    assert "newMessageEventNotificationConfig" not in profile_payload
+    assert profile_payload["humanAgentAssistantConfig"]["notificationConfig"] == {
+        "topic": "projects/demo-bank-project/topics/agent-assist-companion-events",
+        "messageFormat": "JSON",
+    }
     assert (
         profile_payload["humanAgentAssistantConfig"]["humanAgentSuggestionConfig"]
         == {

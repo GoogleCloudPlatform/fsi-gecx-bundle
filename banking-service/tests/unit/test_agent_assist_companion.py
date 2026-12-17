@@ -75,8 +75,8 @@ def test_parse_pubsub_companion_payload_extracts_guidance_reply_and_action_key()
     assert "zero liability" in suggested_reply
 
 
-# Covers: Stage2-Companion-PubSubParser-ActionKeywordFallback
-def test_parse_pubsub_companion_payload_infers_action_key_when_title_missing() -> None:
+# Covers: PR334-MustFix3-NoFreeTextActionInference
+def test_parse_pubsub_companion_payload_does_not_infer_action_key_from_free_text() -> None:
     event_payload: dict[str, object] = {
         "suggestionResults": [
             {
@@ -87,28 +87,14 @@ def test_parse_pubsub_companion_payload_infers_action_key_when_title_missing() -
                                 "displayTitle": "",
                                 "condition": "",
                                 "suggestedAction": (
-                                    "Verify the customer's identity using knowledge-based questions."
-                                ),
-                            },
-                            {
-                                "displayTitle": "",
-                                "condition": "",
-                                "suggestedAction": (
                                     "Deliver Regulation E disclosure and freeze the compromised card."
                                 ),
                             },
                             {
-                                "displayTitle": "",
+                                "displayTitle": "Unmatched Rule Title",
                                 "condition": "",
                                 "suggestedAction": (
-                                    "Reverse the late fee after confirming eligibility."
-                                ),
-                            },
-                            {
-                                "displayTitle": "",
-                                "condition": "",
-                                "suggestedAction": (
-                                    "Update the credit limit once the customer confirms."
+                                    "Reverse the late fee and update the credit limit."
                                 ),
                             },
                         ]
@@ -118,12 +104,7 @@ def test_parse_pubsub_companion_payload_infers_action_key_when_title_missing() -
         ]
     }
     cards, _ = parse_pubsub_companion_payload(event_payload, [])
-    assert [c.suggested_action_key for c in cards] == [
-        "",
-        "freeze_card",
-        "reverse_fee",
-        "update_limit",
-    ]
+    assert [c.suggested_action_key for c in cards] == ["", ""]
 
 
 # Covers: Stage2-Companion-StatelessResourceGuard
@@ -234,3 +215,55 @@ def test_build_batch_create_message_requests_assigns_unique_increasing_send_time
     assert requests_list[0]["message"]["participant"].endswith("/ha-1")
     assert requests_list[1]["message"]["participant"].endswith("/eu-1")
     assert requests_list[2]["message"]["participant"].endswith("/ha-1")
+
+
+# Covers: PR334-MustFix1-PubSubBatchPartitioning
+def test_partition_pubsub_entries_splits_matched_other_and_malformed() -> None:
+    import base64
+    import json
+    from utils.companion_parser import partition_pubsub_entries
+
+    target_conv = "projects/p/locations/global/conversations/c-target"
+    other_conv = "projects/p/locations/global/conversations/c-other"
+
+    def _b64(obj: object) -> str:
+        return base64.b64encode(json.dumps(obj).encode("utf-8")).decode("ascii")
+
+    raw_messages: list[object] = [
+        {
+            "ackId": "ack-match",
+            "message": {
+                "messageId": "m-1",
+                "attributes": {"conversation": target_conv},
+                "data": _b64({"conversation": target_conv, "suggestionResults": []}),
+            },
+        },
+        {
+            "ackId": "ack-other",
+            "message": {
+                "messageId": "m-2",
+                "attributes": {"conversation": other_conv},
+                "data": _b64({"conversation": other_conv}),
+            },
+        },
+        {
+            "ackId": "ack-bad-b64",
+            "message": {"messageId": "m-3", "data": "!!!not-base64!!!"},
+        },
+        {
+            "ackId": "ack-bad-json",
+            "message": {
+                "messageId": "m-4",
+                "data": base64.b64encode(b"{invalid").decode("ascii"),
+            },
+        },
+        {"ackId": "ack-no-msg", "message": "not-a-dict"},
+        {"ackId": "ack-no-conv", "message": {"messageId": "m-6", "data": _b64({"hello": "world"})}},
+        {"ackId": "ack-trail-nbsp", "message": {"messageId": "m-7", "attributes": {"conversation": target_conv}, "data": base64.b64encode(f'{{"conversation":"{target_conv}"}}\u00a0'.encode("utf-8")).decode("ascii")}},
+        {"ackId": "ack-unicode", "message": {"messageId": "m-8", "attributes": {"conversation": target_conv}, "data": base64.b64encode(json.dumps({"conversation": target_conv, "t": "Reg E — café 測試 \u2014 OK", "n": -1.5, "ok": True, "x": [None, {}, []]}, ensure_ascii=False).encode("utf-8")).decode("ascii")}},
+    ]
+
+    ack_ids, nack_ids, matched = partition_pubsub_entries(raw_messages, target_conv)
+    assert ack_ids == ["ack-match", "ack-bad-b64", "ack-bad-json", "ack-no-msg", "ack-no-conv", "ack-trail-nbsp", "ack-unicode"]
+    assert nack_ids == ["ack-other"]
+    assert [m[0] for m in matched] == ["m-1", "m-8"]

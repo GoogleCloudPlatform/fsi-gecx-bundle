@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import logging
 import time
 from typing import Protocol
 
@@ -33,10 +34,10 @@ from models.agent_assist import (
 from utils.companion_parser import (
     build_batch_create_message_requests,
     build_crm_context_summary,
-    decode_pubsub_entry,
     dialogflow_api_host,
     normalize_act1_transcript_for_backfill,
     parse_pubsub_companion_payload,
+    partition_pubsub_entries,
     validate_dialogflow_resource_name,
 )
 
@@ -51,6 +52,7 @@ __all__ = [
 ]
 
 CLOUD_PLATFORM_SCOPE: str = "https://www.googleapis.com/auth/cloud-platform"
+LOGGER: logging.Logger = logging.getLogger(__name__)
 
 
 class _HttpResponse(Protocol):
@@ -70,32 +72,20 @@ class DialogflowCompanionClient:
         self._session: AuthorizedSession = AuthorizedSession(credentials)
         host: str = dialogflow_api_host(runtime_config.env.dialogflow_location)
         self._base_url: str = f"https://{host}/v2beta1"
-        self._headers: dict[str, str] = {
-            "x-goog-user-project": runtime_config.env.project_id
-        }
+        self._headers: dict[str, str] = {"x-goog-user-project": runtime_config.env.project_id}
 
     def _raise_for_http_error(self, action: str, response: _HttpResponse) -> None:
         if response.status_code >= 400:
-            raise RuntimeError(
-                f"Agent Assist {action} failed ({response.status_code}): {response.text}"
-            )
+            raise RuntimeError(f"Agent Assist {action} failed ({response.status_code}): {response.text}")
 
-    def _post_json(
-        self, url: str, payload: dict[str, object], action: str
-    ) -> dict[str, object]:
-        response: _HttpResponse = self._session.post(
-            url, headers=self._headers, json=payload
-        )
+    def _post_json(self, url: str, payload: dict[str, object], action: str) -> dict[str, object]:
+        response: _HttpResponse = self._session.post(url, headers=self._headers, json=payload)
         self._raise_for_http_error(action, response)
         parsed: object = response.json()
         return parsed if isinstance(parsed, dict) else {}
 
     def _create_participant(self, conversation_name: str, role: str) -> str:
-        data: dict[str, object] = self._post_json(
-            f"{self._base_url}/{conversation_name}/participants",
-            {"role": role},
-            f"create {role} participant",
-        )
+        data: dict[str, object] = self._post_json(f"{self._base_url}/{conversation_name}/participants", {"role": role}, f"create {role} participant")
         name: str = str(data.get("name") or "").strip()
         if not name:
             raise RuntimeError(f"Dialogflow returned empty participant name for {role}")
@@ -108,20 +98,14 @@ class DialogflowCompanionClient:
             "languageCode": "en-US",
         }
 
-    def _ingest_crm_context(
-        self, conversation_name: str, customer_id: str, crm_summary: str
-    ) -> None:
+    def _ingest_crm_context(self, conversation_name: str, customer_id: str, crm_summary: str) -> None:
         payload: dict[str, object] = {
             "contextReferences": {
                 "customer_id": self._context_ref(customer_id),
                 "crm_summary": self._context_ref(crm_summary),
             }
         }
-        self._post_json(
-            f"{self._base_url}/{conversation_name}:ingestContextReferences",
-            payload,
-            "ingestContextReferences",
-        )
+        self._post_json(f"{self._base_url}/{conversation_name}:ingestContextReferences", payload, "ingestContextReferences")
 
     def _batch_create_messages(
         self,
@@ -130,33 +114,30 @@ class DialogflowCompanionClient:
         human_agent_participant: str,
         turns: list[ConversationTurn],
     ) -> None:
-        base_time: datetime = datetime.now(timezone.utc) - timedelta(
-            seconds=len(turns) + 2
-        )
+        base_time: datetime = datetime.now(timezone.utc) - timedelta(seconds=len(turns) + 2)
         requests_list: list[dict[str, object]] = build_batch_create_message_requests(
-            conversation_name,
-            end_user_participant,
-            human_agent_participant,
-            turns,
-            base_time,
+            conversation_name, end_user_participant, human_agent_participant, turns, base_time
         )
-        self._post_json(
-            f"{self._base_url}/{conversation_name}/messages:batchCreate",
-            {"requests": requests_list},
-            "messages:batchCreate",
-        )
+        self._post_json(f"{self._base_url}/{conversation_name}/messages:batchCreate", {"requests": requests_list}, "messages:batchCreate")
 
     def _analyze_text(self, participant_name: str, text: str) -> None:
-        self._post_json(
-            f"{self._base_url}/{participant_name}:analyzeContent",
-            {"textInput": {"text": text, "languageCode": "en-US"}},
-            "analyzeContent",
-        )
+        self._post_json(f"{self._base_url}/{participant_name}:analyzeContent", {"textInput": {"text": text, "languageCode": "en-US"}}, "analyzeContent")
 
-    def poll_pubsub_events(
-        self, conversation_name: str
+    def _nack_messages(self, ack_ids: list[str]) -> None:
+        if not ack_ids:
+            return
+        subscription: str = self.runtime_config.env.pubsub_subscription_id
+        response: _HttpResponse = self._session.post(
+            f"https://pubsub.googleapis.com/v1/{subscription}:modifyAckDeadline",
+            headers=self._headers,
+            json={"ackIds": ack_ids, "ackDeadlineSeconds": 0},
+        )
+        if response.status_code >= 400:
+            LOGGER.warning("Agent Assist Pub/Sub modifyAckDeadline failed (%s): %s", response.status_code, response.text)
+
+    def _poll_pubsub_batch(
+        self, conversation_name: str, defer_nack: list[str] | None
     ) -> tuple[list[CompanionGuidanceCard], str, list[str]]:
-        """Pull Pub/Sub events and acknowledge only messages for conversation_name."""
         subscription: str = self.runtime_config.env.pubsub_subscription_id
         data: dict[str, object] = self._post_json(
             f"https://pubsub.googleapis.com/v1/{subscription}:pull",
@@ -166,35 +147,31 @@ class DialogflowCompanionClient:
         raw_messages: object = data.get("receivedMessages")
         if not isinstance(raw_messages, list):
             return [], "", []
-
+        ack_ids, nack_ids, matched_entries = partition_pubsub_entries(
+            raw_messages, conversation_name
+        )
         cards: list[CompanionGuidanceCard] = []
         suggested_reply: str = ""
         message_ids: list[str] = []
-        ack_ids: list[str] = []
-
-        for entry in raw_messages:
-            decoded = decode_pubsub_entry(entry, conversation_name)
-            if decoded is None:
-                continue
-            ack_id, msg_id, payload_dict = decoded
-            if ack_id:
-                ack_ids.append(ack_id)
+        for msg_id, payload_dict in matched_entries:
             if msg_id:
                 message_ids.append(msg_id)
-            msg_cards, msg_reply = parse_pubsub_companion_payload(
-                payload_dict, self.runtime_config.scenario.guidance_instructions
-            )
+            msg_cards, msg_reply = parse_pubsub_companion_payload(payload_dict, self.runtime_config.scenario.guidance_instructions)
             cards.extend(msg_cards)
             if msg_reply:
                 suggested_reply = msg_reply
-
         if ack_ids:
-            self._post_json(
-                f"https://pubsub.googleapis.com/v1/{subscription}:acknowledge",
-                {"ackIds": ack_ids},
-                "Pub/Sub acknowledge",
-            )
+            self._post_json(f"https://pubsub.googleapis.com/v1/{subscription}:acknowledge", {"ackIds": ack_ids}, "Pub/Sub acknowledge")
+        if nack_ids:
+            if defer_nack is not None:
+                defer_nack.extend(nack_ids)
+            else:
+                self._nack_messages(nack_ids)
         return cards, suggested_reply, message_ids
+
+    def poll_pubsub_events(self, conversation_name: str) -> tuple[list[CompanionGuidanceCard], str, list[str]]:
+        """Pull Pub/Sub events, ack matched messages, and immediately nack others."""
+        return self._poll_pubsub_batch(conversation_name, None)
 
     def _poll_with_retries(
         self, conversation_name: str, max_attempts: int, delay_seconds: float
@@ -202,66 +179,42 @@ class DialogflowCompanionClient:
         cards: list[CompanionGuidanceCard] = []
         suggested_reply: str = ""
         message_ids: list[str] = []
-        for attempt in range(max_attempts):
-            batch_cards, batch_reply, batch_ids = self.poll_pubsub_events(
-                conversation_name
-            )
-            cards.extend(batch_cards)
-            if batch_reply:
-                suggested_reply = batch_reply
-            message_ids.extend(batch_ids)
-            if cards or suggested_reply or attempt + 1 == max_attempts:
-                break
-            time.sleep(delay_seconds)
+        deferred_nack_ids: list[str] = []
+        try:
+            for attempt in range(max_attempts):
+                batch_cards, batch_reply, batch_ids = self._poll_pubsub_batch(conversation_name, deferred_nack_ids)
+                cards.extend(batch_cards)
+                if batch_reply:
+                    suggested_reply = batch_reply
+                message_ids.extend(batch_ids)
+                if cards or suggested_reply or attempt + 1 == max_attempts:
+                    break
+                time.sleep(delay_seconds)
+        finally:
+            self._nack_messages(deferred_nack_ids)
         return cards, suggested_reply, message_ids
 
     def start_conversation(
-        self,
-        customer_id: str,
-        crm_summary: str,
-        prior_turns: list[ConversationTurn],
+        self, customer_id: str, crm_summary: str, prior_turns: list[ConversationTurn]
     ) -> CompanionProactiveState:
         """Create a Dialogflow conversation, ingest CRM + Act 1 history, and poll guidance."""
         env = self.runtime_config.env
         parent: str = f"projects/{env.project_id}/locations/{env.dialogflow_location}"
-        conv_data: dict[str, object] = self._post_json(
-            f"{self._base_url}/{parent}/conversations",
-            {"conversationProfile": env.conversation_profile_id},
-            "create conversation",
-        )
+        conv_data: dict[str, object] = self._post_json(f"{self._base_url}/{parent}/conversations", {"conversationProfile": env.conversation_profile_id}, "create conversation")
         conversation_name: str = str(conv_data.get("name") or "").strip()
         if not conversation_name:
             raise RuntimeError("Dialogflow returned empty conversation name")
-
-        human_agent_participant: str = self._create_participant(
-            conversation_name, "HUMAN_AGENT"
-        )
-        end_user_participant: str = self._create_participant(
-            conversation_name, "END_USER"
-        )
+        human_agent_participant: str = self._create_participant(conversation_name, "HUMAN_AGENT")
+        end_user_participant: str = self._create_participant(conversation_name, "END_USER")
         self._ingest_crm_context(conversation_name, customer_id, crm_summary)
-
         if prior_turns:
             if prior_turns[-1].role == "END_USER":
                 if prior_turns[:-1]:
-                    self._batch_create_messages(
-                        conversation_name,
-                        end_user_participant,
-                        human_agent_participant,
-                        prior_turns[:-1],
-                    )
+                    self._batch_create_messages(conversation_name, end_user_participant, human_agent_participant, prior_turns[:-1])
                 self._analyze_text(end_user_participant, prior_turns[-1].text)
             else:
-                self._batch_create_messages(
-                    conversation_name,
-                    end_user_participant,
-                    human_agent_participant,
-                    prior_turns,
-                )
-
-        cards, suggested_reply, message_ids = self._poll_with_retries(
-            conversation_name, max_attempts=6, delay_seconds=0.5
-        )
+                self._batch_create_messages(conversation_name, end_user_participant, human_agent_participant, prior_turns)
+        cards, suggested_reply, message_ids = self._poll_with_retries(conversation_name, max_attempts=6, delay_seconds=0.5)
         return CompanionProactiveState(
             conversation_name=conversation_name,
             end_user_participant=end_user_participant,
@@ -272,24 +225,14 @@ class DialogflowCompanionClient:
         )
 
     def send_participant_message(
-        self,
-        conversation_name: str,
-        participant_role: str,
-        participant_name: str,
-        text: str,
+        self, conversation_name: str, participant_role: str, participant_name: str, text: str
     ) -> tuple[list[CompanionGuidanceCard], str, list[str]]:
         """Send one live utterance to Dialogflow analyzeContent and poll Pub/Sub."""
         self._analyze_text(participant_name, text)
         attempts: int = 4 if participant_role == "END_USER" else 1
-        return self._poll_with_retries(
-            conversation_name, max_attempts=attempts, delay_seconds=0.5
-        )
+        return self._poll_with_retries(conversation_name, max_attempts=attempts, delay_seconds=0.5)
 
     def complete_conversation(self, conversation_name: str) -> str:
         """Mark the Dialogflow conversation as completed."""
-        self._post_json(
-            f"{self._base_url}/{conversation_name}:complete",
-            {},
-            "complete conversation",
-        )
+        self._post_json(f"{self._base_url}/{conversation_name}:complete", {}, "complete conversation")
         return "COMPLETED"

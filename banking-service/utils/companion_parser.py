@@ -16,9 +16,7 @@
 
 from __future__ import annotations
 
-import base64
 from datetime import datetime, timedelta, timezone
-import json
 import re
 
 from models.agent_assist import (
@@ -26,6 +24,7 @@ from models.agent_assist import (
     ConversationTurn,
     GuidanceInstructionRule,
 )
+from utils.json_guard import decode_pubsub_json_dict
 
 _RESOURCE_ID_PATTERN: str = r"[A-Za-z0-9_-]+"
 
@@ -46,19 +45,6 @@ def _extract_suggestion_results(event_payload: dict[str, object]) -> list[object
     if isinstance(nested, dict) and isinstance(nested.get("suggestionResults"), list):
         return list(nested["suggestionResults"])
     return []
-
-
-def _infer_action_key_from_text(action_text: str) -> str:
-    lower: str = action_text.lower()
-    if ("freeze" in lower or "block" in lower) and "card" in lower:
-        return "freeze_card"
-    if "reverse" in lower and "fee" in lower:
-        return "reverse_fee"
-    if "credit limit" in lower and (
-        "update" in lower or "adjust" in lower or "increase" in lower
-    ):
-        return "update_limit"
-    return ""
 
 
 def parse_pubsub_companion_payload(
@@ -102,12 +88,7 @@ def parse_pubsub_companion_payload(
             item_reply: str = str(item.get("suggestedReply") or "").strip()
             if item_reply and not suggested_reply:
                 suggested_reply = item_reply
-            title_key: str = title.casefold()
-            action_key: str = (
-                rule_action_map[title_key]
-                if title_key in rule_action_map
-                else _infer_action_key_from_text(action_text)
-            )
+            action_key: str = rule_action_map.get(title.casefold(), "")
             if title or action_text:
                 cards.append(
                     CompanionGuidanceCard(
@@ -184,29 +165,66 @@ def normalize_act1_transcript_for_backfill(
     return normalized
 
 
+def _classify_pubsub_entry(
+    entry: object, conversation_name: str
+) -> tuple[str, str, str, dict[str, object]]:
+    """Classify one Pub/Sub entry as matched, other_conversation, or malformed."""
+    if not isinstance(entry, dict):
+        return "skip", "", "", {}
+    ack_id: str = str(entry.get("ackId") or "").strip()
+    msg: object = entry.get("message")
+    if not isinstance(msg, dict):
+        return "malformed", ack_id, "", {}
+    attrs: object = msg.get("attributes")
+    attr_dict: dict[str, object] = attrs if isinstance(attrs, dict) else {}
+    raw_data: str = str(msg.get("data") or "").strip()
+    payload_dict: dict[str, object] | None = decode_pubsub_json_dict(raw_data)
+    if payload_dict is None:
+        return "malformed", ack_id, "", {}
+    msg_conv: str = str(
+        attr_dict.get("conversation") or payload_dict.get("conversation") or ""
+    ).strip()
+    if not msg_conv:
+        return "malformed", ack_id, "", {}
+    if msg_conv != conversation_name:
+        return "other_conversation", ack_id, "", {}
+    msg_id: str = str(msg.get("messageId") or "").strip()
+    return "matched", ack_id, msg_id, payload_dict
+
+
+def partition_pubsub_entries(
+    raw_messages: list[object], conversation_name: str
+) -> tuple[list[str], list[str], list[tuple[str, dict[str, object]]]]:
+    """Partition Pub/Sub entries into ack_ids, nack_ids, and matched payloads."""
+    ack_ids: list[str] = []
+    nack_ids: list[str] = []
+    matched_entries: list[tuple[str, dict[str, object]]] = []
+    for entry in raw_messages:
+        status, ack_id, msg_id, payload_dict = _classify_pubsub_entry(
+            entry, conversation_name
+        )
+        if status == "skip":
+            continue
+        if status == "other_conversation":
+            if ack_id:
+                nack_ids.append(ack_id)
+            continue
+        if ack_id:
+            ack_ids.append(ack_id)
+        if status == "matched":
+            matched_entries.append((msg_id, payload_dict))
+    return ack_ids, nack_ids, matched_entries
+
+
 def decode_pubsub_entry(
     entry: object, conversation_name: str
 ) -> tuple[str, str, dict[str, object]] | None:
     """Decode one Pub/Sub entry if it belongs to conversation_name."""
-    if not isinstance(entry, dict):
-        return None
-    ack_id: str = str(entry.get("ackId") or "").strip()
-    msg: object = entry.get("message")
-    if not isinstance(msg, dict):
-        return None
-    attrs: object = msg.get("attributes")
-    attr_dict: dict[str, object] = attrs if isinstance(attrs, dict) else {}
-    raw_data: str = str(msg.get("data") or "").strip()
-    decoded: object = (
-        json.loads(base64.b64decode(raw_data).decode("utf-8")) if raw_data else {}
+    status, ack_id, msg_id, payload_dict = _classify_pubsub_entry(
+        entry, conversation_name
     )
-    payload_dict: dict[str, object] = decoded if isinstance(decoded, dict) else {}
-    msg_conv: str = str(
-        attr_dict.get("conversation") or payload_dict.get("conversation") or ""
-    ).strip()
-    if msg_conv != conversation_name:
+    if status != "matched":
         return None
-    msg_id: str = str(msg.get("messageId") or "").strip()
     return ack_id, msg_id, payload_dict
 
 

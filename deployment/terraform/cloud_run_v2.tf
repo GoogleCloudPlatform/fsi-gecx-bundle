@@ -395,8 +395,7 @@ resource "google_cloud_run_v2_service" "banking_service" {
     google_project_iam_member.banking_service_sa_alloydb_client,
     google_project_iam_member.banking_service_sa_service_usage_consumer,
     google_pubsub_subscription_iam_member.banking_service_pubsub_subscriber,
-    google_pubsub_subscription_iam_member.banking_service_pubsub_viewer,
-    google_project_iam_member.banking_sa_dialogflow_admin,
+    google_project_iam_member.banking_sa_dialogflow_client,
   ]
 }
 

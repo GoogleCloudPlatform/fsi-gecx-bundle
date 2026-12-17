@@ -34,13 +34,14 @@ resource "google_pubsub_topic" "agent_assist_companion_events" {
 }
 
 resource "google_pubsub_subscription" "agent_assist_companion_sub" {
-  count                      = var.enable_agent_assist ? 1 : 0
-  name                       = "agent-assist-companion-sub"
-  topic                      = google_pubsub_topic.agent_assist_companion_events[0].name
-  project                    = var.project_id
-  ack_deadline_seconds       = 60
-  retain_acked_messages      = false
-  message_retention_duration = "86400s"
+  count                 = var.enable_agent_assist ? 1 : 0
+  name                  = "agent-assist-companion-sub"
+  topic                 = google_pubsub_topic.agent_assist_companion_events[0].name
+  project               = var.project_id
+  ack_deadline_seconds  = 15
+  retain_acked_messages = false
+  # Short retention limits stale backlog on shared pull; move to push-to-Redis for multi-replica scale.
+  message_retention_duration = "600s"
 }
 
 resource "google_pubsub_topic_iam_member" "dialogflow_pubsub_publisher" {
@@ -59,14 +60,6 @@ resource "google_pubsub_subscription_iam_member" "banking_service_pubsub_subscri
   member       = "serviceAccount:${google_service_account.banking_service_account.email}"
 }
 
-resource "google_pubsub_subscription_iam_member" "banking_service_pubsub_viewer" {
-  count        = var.enable_agent_assist ? 1 : 0
-  project      = var.project_id
-  subscription = google_pubsub_subscription.agent_assist_companion_sub[0].name
-  role         = "roles/pubsub.viewer"
-  member       = "serviceAccount:${google_service_account.banking_service_account.email}"
-}
-
 resource "google_project_iam_member" "dialogflow_sa_aiplatform" {
   count   = var.enable_agent_assist ? 1 : 0
   project = var.project_id
@@ -74,9 +67,12 @@ resource "google_project_iam_member" "dialogflow_sa_aiplatform" {
   member  = "serviceAccount:${google_project_service_identity.dialogflow_sa[0].email}"
 }
 
-resource "google_project_iam_member" "banking_sa_dialogflow_admin" {
+# conversations.create requires dialogflow.conversationProfiles.get, which is included in
+# roles/dialogflow.agentAssistClient (absent from roles/dialogflow.client) without granting
+# full roles/dialogflow.admin.
+resource "google_project_iam_member" "banking_sa_dialogflow_client" {
   count   = var.enable_agent_assist ? 1 : 0
   project = var.project_id
-  role    = "roles/dialogflow.admin"
+  role    = "roles/dialogflow.agentAssistClient"
   member  = "serviceAccount:${google_service_account.banking_service_account.email}"
 }
