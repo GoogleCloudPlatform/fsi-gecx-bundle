@@ -29,7 +29,10 @@ from utils.ces_escalation_parser import (
 )
 from utils.database import SessionLocal
 
-ProvisionerFn = Callable[[str, str, str, list[dict[str, str]]], GecxHandoffRoomGrant]
+# (customer_id, runtime_session_id, support_session_id, reason, transcript)
+ProvisionerFn = Callable[
+    [str, str, str, str, list[dict[str, str]]], GecxHandoffRoomGrant
+]
 
 __all__ = [
     "ProvisionerFn",
@@ -66,6 +69,7 @@ def build_handoff_failure_events() -> list[dict[str, str]]:
 def provision_gecx_handoff(
     customer_id: str,
     session_id: str,
+    support_session_id: str,
     reason: str,
     transcript: list[dict[str, str]],
 ) -> GecxHandoffRoomGrant:
@@ -75,6 +79,7 @@ def provision_gecx_handoff(
         return SupportService(db).create_gecx_handoff(
             customer_id,
             session_id,
+            support_session_id,
             reason,
             transcript,
         )
@@ -86,6 +91,7 @@ async def resolve_terminal_voice_event_with_provisioner(
     signal: CesEndSessionSignal,
     customer_id: str,
     session_id: str,
+    support_session_id: str,
     app_id: str,
     transcript: list[dict[str, str]],
     provisioner: ProvisionerFn,
@@ -97,6 +103,7 @@ async def resolve_terminal_voice_event_with_provisioner(
             provisioner,
             customer_id,
             session_id,
+            support_session_id,
             signal.reason,
             transcript,
         )
@@ -107,12 +114,19 @@ async def resolve_terminal_voice_event(
     signal: CesEndSessionSignal,
     customer_id: str,
     session_id: str,
+    support_session_id: str,
     app_id: str,
     transcript: list[dict[str, str]],
 ) -> dict[str, str]:
     """Provision a LiveKit handoff grant if escalated and build the terminal event."""
     return await resolve_terminal_voice_event_with_provisioner(
-        signal, customer_id, session_id, app_id, transcript, provision_gecx_handoff
+        signal,
+        customer_id,
+        session_id,
+        support_session_id,
+        app_id,
+        transcript,
+        provision_gecx_handoff,
     )
 
 
@@ -121,6 +135,7 @@ async def emit_terminal_voice_event(
     signal: CesEndSessionSignal,
     customer_id: str,
     session_id: str,
+    support_session_id: str,
     app_id: str,
     transcript: list[dict[str, str]],
     provisioner: ProvisionerFn,
@@ -128,7 +143,13 @@ async def emit_terminal_voice_event(
     """Resolve and enqueue the terminal voice event, emitting failure frames before re-raising."""
     try:
         event: dict[str, str] = await resolve_terminal_voice_event_with_provisioner(
-            signal, customer_id, session_id, app_id, transcript, provisioner
+            signal,
+            customer_id,
+            session_id,
+            support_session_id,
+            app_id,
+            transcript,
+            provisioner,
         )
     except Exception:
         for failure_event in build_handoff_failure_events():

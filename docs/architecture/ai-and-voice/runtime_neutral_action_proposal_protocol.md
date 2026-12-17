@@ -192,12 +192,26 @@ The published definitions bind `general_acknowledgment.v1`: flexible presentatio
 | `COMMITTING` → `COMMITTED` | The authoritative result is durably stored. |
 | Expiry → `EXPIRED` | The proposal cannot execute. |
 | Reset mismatch or changed preconditions → `INVALIDATED` | Previously prepared authority or facts are no longer usable. |
+| Human escalation → `INVALIDATED` (`ESCALATED_TO_HUMAN`) | The customer was handed to a human before deciding; the offer cannot execute. |
 
 Only one unresolved proposal is allowed per customer/support session. Scoped idempotency keys bind preparation retries to the same immutable action. Proposal locking and durable results prevent duplicate execution; retries return the existing result or a pending disposition. Registered reconciliation recovers an uncertain outcome where the capability supports it.
 
 Lifecycle state, transition audit, and domain mutations commit in the same database transaction. A failed transaction removes its tentative transitions and success records. A commit-started event records an accepted execution claim; it is not proof that the banking mutation completed. Presentation and confirmation may be persisted together when a later decision arrives, so their audit timestamps indicate recording time, not independently measured speech times.
 
 Only an authoritative successful tool result can justify a success statement or UI state change. Runtime closeout follows the banking action as a separate lifecycle and cannot authorize an action.
+
+### Human escalation
+
+Escalation is never blocked by a pending proposal. When a voice runtime hands the customer to a human, the banking service creates the PENDING escalation and dispositions the support session's proposal in the same database transaction. CES passes the trusted bootstrap support session to `SupportService.create_gecx_handoff`; ADK sends its session ID as `support_session_id` to `POST /support/escalate`. The scope is exactly one customer and one support session.
+
+- A `PROPOSED`, `PRESENTED` or `CONFIRMED` proposal is invalidated with `ESCALATED_TO_HUMAN`, recording the standard `ACTION_PROPOSAL_INVALIDATED` event and evidence snapshot. A later commit receives the standard state refusal.
+- A `COMMITTING` or terminal proposal is never changed. The most recent proposal in scope is recorded as context, with a bounded outcome code when committed. A stale active proposal is expired first.
+- The escalation stores `proposal_id` and an allowlisted `proposal_handoff` summary: definition identity, prior and current state, disposition, reason code, the banking-authored `customer_safe_summary`, the bounded outcome and the transition event ID. It never stores payload facts, evidence, results or tokens. Only the staff-gated `GET /support/escalations` returns it.
+- Close-out runs in a savepoint. If it fails, its partial changes roll back, the escalation still commits with disposition `CLOSEOUT_FAILED`, and the proposal falls back to expiry. Reaching a human takes priority over close-out.
+- The escalation records its `support_session_id`. A retry for the same handoff room, customer (in either identity form) and support session returns the existing escalation without another transition. A row left PENDING by an earlier session of the same customer is marked `ABANDONED` and replaced in the same transaction, so the new session's proposal is closed out. A partial unique index allows one PENDING escalation per room; a room pending for another customer is refused. An escalation update from the same support session retries a close-out that failed.
+- Support staff can call `POST /support/escalate`, so staff can withdraw a customer's open offer this way. This only reduces authority and is audited like any other invalidation.
+
+A banking refusal with recovery class `ESCALATE` (for example `MULTIPLE_OPEN_CREDIT_ACCOUNTS`) leads both runtimes to explain the bank message and offer a specialist; the transfer happens when the customer accepts.
 
 ## Audit contract and BigQuery
 

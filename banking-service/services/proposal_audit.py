@@ -108,11 +108,40 @@ def emit(
     return event_id
 
 
+def bounded_outcome_code(result_payload):
+    """Return a short upper-snake banking outcome code from a stored result.
+
+    Only code-shaped values qualify, so free text in a result never leaves it.
+    """
+    result = result_payload or {}
+    return next(
+        (
+            value
+            for value in [
+                result.get("outcome"),
+                result.get("wallet_provisioning_status"),
+                result.get("status"),
+            ]
+            if isinstance(value, str)
+            and len(value) <= 64
+            and value[:1].isascii()
+            and value[:1].isalpha()
+            and value[:1].isupper()
+            and all(c.isascii() and (c.isupper() or c.isdigit() or c == "_") for c in value)
+        ),
+        None,
+    )
+
+
+def transition_event_id(proposal_id, stage):
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"{CONTRACT}:{proposal_id}:{stage}"))
+
+
 def record_transition(
     db, proposal, spec, stage, *, recorder=record_audit_event, reason=None
 ):
     evidence = proposal.confirmation_evidence or {}
-    event_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{CONTRACT}:{proposal.id}:{stage}"))
+    event_id = transition_event_id(proposal.id, stage)
     # A replay/reconciliation must not append another transition for a state
     # already recorded. The row is locked by the lifecycle caller.
     if (
@@ -165,28 +194,7 @@ def record_transition(
             "result_success": (proposal.result_payload or {}).get("success")
             if type((proposal.result_payload or {}).get("success")) is bool
             else None,
-            "banking_outcome": next(
-                (
-                    value
-                    for value in [
-                        (proposal.result_payload or {}).get("outcome"),
-                        (proposal.result_payload or {}).get(
-                            "wallet_provisioning_status"
-                        ),
-                        (proposal.result_payload or {}).get("status"),
-                    ]
-                    if isinstance(value, str)
-                    and len(value) <= 64
-                    and value[:1].isascii()
-                    and value[:1].isalpha()
-                    and value[:1].isupper()
-                    and all(
-                        c.isascii() and (c.isupper() or c.isdigit() or c == "_")
-                        for c in value
-                    )
-                ),
-                None,
-            ),
+            "banking_outcome": bounded_outcome_code(proposal.result_payload),
             "policy": {
                 "name": policy.name,
                 "risk_tier": policy.risk_tier.name,

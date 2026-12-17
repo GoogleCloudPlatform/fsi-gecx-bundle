@@ -156,6 +156,9 @@ def create_db_engine(url_str=DATABASE_URL, **kwargs):
             
     sanitized_url = make_url(url_str).render_as_string(hide_password=True)
     logger.info(f"Creating database engine for connection: {sanitized_url}")
+    # Keep bound parameters (transcripts, identifiers) out of exception text
+    # and therefore out of logs.
+    engine_args.setdefault("hide_parameters", True)
     new_engine = create_engine(url_str, connect_args=connect_args, **engine_args)
 
     return new_engine

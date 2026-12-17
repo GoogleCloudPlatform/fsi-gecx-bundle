@@ -34,12 +34,17 @@ from services.proposal_protocol import (
     ValidatedRuntimeEvidence,
 )
 from utils.audit import record_audit_event
-from services.proposal_audit import record_transition
+from services.proposal_audit import (
+    bounded_outcome_code,
+    record_transition,
+    transition_event_id,
+)
 
 
 DEFAULT_PROPOSAL_TTL_SECONDS = 180
 ACTIVE_PROPOSAL_STATUSES = ("PROPOSED", "PRESENTED", "CONFIRMED", "COMMITTING")
 TERMINAL_STATUSES = {"COMMITTED", "DECLINED", "INVALIDATED", "EXPIRED"}
+ESCALATED_TO_HUMAN = "ESCALATED_TO_HUMAN"
 
 
 class ProposalError(ValueError):
@@ -744,6 +749,81 @@ class ProposalLifecycleEngine:
         self.db.flush()
         self._record_disposition_event(proposal)
         return proposal
+
+    def close_out_for_escalation(
+        self,
+        *,
+        customer_id,
+        support_session_id: str,
+        now: datetime.datetime | None = None,
+    ) -> dict[str, Any] | None:
+        """Disposition the scope's proposal when the customer is handed to a human.
+
+        Scope is exactly one customer and one support session. An unresolved
+        proposal (PROPOSED, PRESENTED or CONFIRMED) is invalidated with
+        ``ESCALATED_TO_HUMAN`` through the standard transition audit and
+        evidence snapshot. A COMMITTING or terminal proposal is never changed;
+        the most recent proposal in scope is reported as context instead. A
+        stale active proposal is expired first, exactly as preparation does.
+
+        Returns an allowlisted, staff-facing summary, or ``None`` when the
+        scope has no proposal. Only flushes: the caller owns the transaction.
+        """
+        now = as_utc(now or utcnow())
+        active = self._lock_and_find_active_proposal(
+            customer_id=customer_id,
+            support_session_id=support_session_id,
+            now=now,
+        )
+        if active is not None and active.status != "COMMITTING":
+            status_before = active.status
+            self.invalidate(active.id, reason=ESCALATED_TO_HUMAN, now=now)
+            return self._handoff_view(
+                active,
+                status_before=status_before,
+                disposition="INVALIDATED",
+                audit_event_id=transition_event_id(active.id, "INVALIDATED"),
+            )
+        latest = active or (
+            self.db.query(ActionProposal)
+            .filter(
+                ActionProposal.customer_id == customer_id,
+                ActionProposal.support_session_id == support_session_id,
+            )
+            .order_by(ActionProposal.created_at.desc(), ActionProposal.id.desc())
+            .first()
+        )
+        if latest is None:
+            return None
+        return self._handoff_view(
+            latest, status_before=latest.status, disposition="UNCHANGED"
+        )
+
+    @staticmethod
+    def _handoff_view(
+        proposal: ActionProposal,
+        *,
+        status_before: str,
+        disposition: str,
+        audit_event_id: str | None = None,
+    ) -> dict[str, Any]:
+        # Code-owned allowlist: identity, lifecycle codes and the banking-authored
+        # presentation stored at preparation. Never payload, evidence or results.
+        return {
+            "proposal_id": str(proposal.id),
+            "action_type": proposal.action_type,
+            "definition_id": proposal.definition_id,
+            "definition_revision": proposal.definition_revision,
+            "status_before": status_before,
+            "status": proposal.status,
+            "disposition": disposition,
+            "reason_code": proposal.invalidation_reason,
+            "customer_safe_summary": proposal.customer_safe_summary,
+            "banking_outcome": bounded_outcome_code(proposal.result_payload)
+            if proposal.status == "COMMITTED"
+            else None,
+            "audit_event_id": audit_event_id,
+        }
 
     def claim_commit(
         self,

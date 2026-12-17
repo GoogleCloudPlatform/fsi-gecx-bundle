@@ -37,6 +37,8 @@ class EscalationPayload(BaseModel):
     reason: str
     transcript: list = Field(default_factory=list)
     escalation_id: str | None = None
+    # Trusted voice-runtime scope used to close out the session's proposal.
+    support_session_id: str | None = Field(default=None, max_length=255)
 
 
 @router.get("/escalations", dependencies=[Depends(require_support_staff)])

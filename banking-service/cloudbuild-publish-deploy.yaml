@@ -295,6 +295,6 @@ options:
 substitutions:
   _REGION: "us-central1"
   _TRIGGER_DEPLOY: "false"
-  _EXPECTED_ALEMBIC_REVISION: "a3f8c1d5e902"
+  _EXPECTED_ALEMBIC_REVISION: "b7e3c9d1f402"
   _IAM_DBA_USERS: ""
   _IAM_DB_VIEWER_USERS: ""

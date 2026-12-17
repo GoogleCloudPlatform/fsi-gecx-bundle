@@ -356,6 +356,27 @@ def test_ces_questions_preserve_proposal_and_revision_is_explicit():
     assert closeout["error"] == "PROPOSAL_DECISION_REQUIRED"
 
 
+def test_ces_human_escalation_is_never_blocked_by_a_pending_proposal():
+    closeout_callback = _load("before_tool_callbacks/enforce_closeout.py")
+    variables = {
+        "proposal_id": "proposal-1",
+        "proposal_commit_attempted": True,
+        "closeout_checkpoint_state": "OFFERED",
+        "closeout_delegation_authorized": True,
+    }
+
+    result = closeout_callback.before_tool_callback(
+        SimpleNamespace(name="transfer_to_agent"),
+        {"agent_name": "Human Escalation Agent"},
+        Context(invocation_id="turn-2", variables=variables),
+    )
+
+    assert result is None
+    # Banking, not CES, resolves the proposal in the escalation transaction.
+    assert variables["proposal_id"] == "proposal-1"
+    assert variables["closeout_checkpoint_state"] == ""
+    assert variables["closeout_delegation_authorized"] is False
+
 def test_ces_closeout_uses_callback_checkpoint_and_later_turn_ordering():
     capture_callback = _load("after_tool_callbacks/capture_proposal.py")
     advance_callback = _load(

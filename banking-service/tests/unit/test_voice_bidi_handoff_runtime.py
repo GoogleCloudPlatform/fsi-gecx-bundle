@@ -26,7 +26,11 @@ from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
+from models.action_proposal import ActionProposal
+from models.audit import AuditOutbox
 from models.ces_escalation import CesEndSessionSignal, GecxHandoffRoomGrant
+from models.identity import User
+from models.playbook import Playbook, PlaybookChangeRequest, PlaybookRevision
 from models.support import Escalation
 from services.support import SupportService
 from services.voice_bidi_handoff import (
@@ -38,7 +42,12 @@ from utils.database import create_db_engine
 
 def _new_sqlite_session(tmp_path: Path, filename: str) -> Session:
     engine = create_db_engine(f"sqlite:///{tmp_path / filename}")
-    Escalation.__table__.create(bind=engine, checkfirst=True)
+    # Everything proposal close-out reads, so the handoff runs its real path.
+    for model in (
+        Playbook, PlaybookRevision, PlaybookChangeRequest, User, ActionProposal,
+        AuditOutbox, Escalation,
+    ):
+        model.__table__.create(bind=engine, checkfirst=True)
     factory = sessionmaker(autocommit=False, autoflush=False, bind=engine)
     return factory()
 
@@ -58,10 +67,13 @@ def test_create_gecx_handoff_persists_sanitized_pending_row_and_is_idempotent(
 ) -> None:
     db: Session = _new_sqlite_session(tmp_path, "handoff_ok.db")
     try:
+        db.add(User(auth_provider_uid="cust-101", email="cust-101@example.com"))
+        db.commit()
         service = SupportService(db)
         grant_first: GecxHandoffRoomGrant = service.create_gecx_handoff(
             customer_id="cust-101",
             session_id="projects/p/locations/us/apps/a/sessions/s-001",
+            support_session_id="ces-support-001",
             reason="Need specialist\n4111222233334444",
             transcript=[
                 {"author": "user", "text": "My card 4111-2222-3333-4444 ending 3065"}
@@ -70,6 +82,7 @@ def test_create_gecx_handoff_persists_sanitized_pending_row_and_is_idempotent(
         grant_second: GecxHandoffRoomGrant = service.create_gecx_handoff(
             customer_id="cust-101",
             session_id="projects/p/locations/us/apps/a/sessions/s-001",
+            support_session_id="ces-support-001",
             reason="Need specialist",
             transcript=[],
         )
@@ -86,6 +99,11 @@ def test_create_gecx_handoff_persists_sanitized_pending_row_and_is_idempotent(
         assert isinstance(row.transcript, list) and len(row.transcript) == 1
         assert "4111" not in row.transcript[0]["text"]
         assert "3065" in row.transcript[0]["text"]
+        # Close-out ran for a resolvable customer with no proposal in scope;
+        # it neither failed nor attached a proposal.
+        assert row.support_session_id == "ces-support-001"
+        assert row.proposal_id is None
+        assert row.proposal_handoff is None
 
         claims: dict[str, object] = _decode_jwt_claims(grant_first.livekit_token)
         assert claims["sub"] == "user-cust-101"
@@ -111,6 +129,7 @@ def test_create_gecx_handoff_rolls_back_cleanly_on_db_commit_error(
             service.create_gecx_handoff(
                 customer_id="cust-err",
                 session_id="sess-err",
+                support_session_id="ces-support-err",
                 reason="escalate_to_human",
                 transcript=[],
             )
@@ -124,15 +143,16 @@ def test_create_gecx_handoff_rolls_back_cleanly_on_db_commit_error(
 async def test_resolve_and_emit_terminal_voice_event_covers_normal_escalated_and_failure() -> (
     None
 ):
-    calls: list[tuple[str, str]] = []
+    calls: list[tuple[str, str, str]] = []
 
     def _ok_provisioner(
         customer_id: str,
         session_id: str,
+        support_session_id: str,
         reason: str,
         transcript: list[dict[str, str]],
     ) -> GecxHandoffRoomGrant:
-        calls.append((customer_id, session_id))
+        calls.append((customer_id, session_id, support_session_id))
         return GecxHandoffRoomGrant(
             escalation_id="esc-99",
             room_name="gecx-handoff-uuid-99",
@@ -142,6 +162,7 @@ async def test_resolve_and_emit_terminal_voice_event_covers_normal_escalated_and
     def _failing_provisioner(
         customer_id: str,
         session_id: str,
+        support_session_id: str,
         reason: str,
         transcript: list[dict[str, str]],
     ) -> GecxHandoffRoomGrant:
@@ -151,7 +172,7 @@ async def test_resolve_and_emit_terminal_voice_event_covers_normal_escalated_and
         has_end_session=True, session_escalated=False, reason=""
     )
     normal_event: dict[str, str] = await resolve_terminal_voice_event_with_provisioner(
-        normal_signal, "cust-1", "sess-1", "app-1", [], _ok_provisioner
+        normal_signal, "cust-1", "sess-1", "support-1", "app-1", [], _ok_provisioner
     )
     assert normal_event == {"type": "SESSION_END", "reason": "CES_END_SESSION"}
     assert calls == []
@@ -161,9 +182,9 @@ async def test_resolve_and_emit_terminal_voice_event_covers_normal_escalated_and
     )
     queue_ok: asyncio.Queue[dict[str, str]] = asyncio.Queue()
     await emit_terminal_voice_event(
-        queue_ok, esc_signal, "cust-1", "sess-1", "app-1", [], _ok_provisioner
+        queue_ok, esc_signal, "cust-1", "sess-1", "support-1", "app-1", [], _ok_provisioner
     )
-    assert calls == [("cust-1", "sess-1")]
+    assert calls == [("cust-1", "sess-1", "support-1")]
     queued_ok: dict[str, str] = queue_ok.get_nowait()
     assert queued_ok["type"] == "SESSION_ESCALATED"
     assert queued_ok["escalation_id"] == "esc-99"
@@ -172,7 +193,7 @@ async def test_resolve_and_emit_terminal_voice_event_covers_normal_escalated_and
     queue_fail: asyncio.Queue[dict[str, str]] = asyncio.Queue()
     with pytest.raises(RuntimeError, match="db unavailable"):
         await emit_terminal_voice_event(
-            queue_fail, esc_signal, "cust-1", "sess-2", "app-1", [], _failing_provisioner
+            queue_fail, esc_signal, "cust-1", "sess-2", "support-2", "app-1", [], _failing_provisioner
         )
     ev1: dict[str, str] = queue_fail.get_nowait()
     ev2: dict[str, str] = queue_fail.get_nowait()

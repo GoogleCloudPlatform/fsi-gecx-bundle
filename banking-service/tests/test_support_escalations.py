@@ -108,6 +108,50 @@ async def test_list_pending_escalations_success(async_client, db_session):
     assert data[0]["room_name"] == "room-test-2"
     assert data[1]["room_name"] == "room-test-1"
     assert data[1]["transcript"] == [{"author": "user", "text": "hello"}]
+    assert data[1]["proposal"] is None
+
+
+@pytest.mark.asyncio
+async def test_staff_list_includes_the_proposal_handoff_summary(async_client, db_session):
+    proposal_id = uuid.uuid4()
+    handoff = {
+        "proposal_id": str(proposal_id),
+        "action_type": "ADJUST_CREDIT_LIMIT",
+        "status_before": "PRESENTED",
+        "status": "INVALIDATED",
+        "disposition": "INVALIDATED",
+        "reason_code": "ESCALATED_TO_HUMAN",
+        "customer_safe_summary": "Raise your limit from $5,000.00 to $6,000.00.",
+    }
+    db_session.add(
+        Escalation(
+            room_name="room-offer",
+            customer_id="cust-1",
+            status="PENDING",
+            proposal_id=proposal_id,
+            proposal_handoff=handoff,
+        )
+    )
+    db_session.commit()
+
+    response = await async_client.get("/support/escalations")
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json()[0]["proposal"] == handoff
+
+
+async def test_escalate_refuses_a_pending_room_owned_by_another_customer(
+    async_client, db_session, deployed, act_as, escalation
+):
+    act_as(VOICE_AGENT_SA)
+
+    response = await async_client.post(
+        "/support/escalate",
+        json={"room_name": escalation.room_name, "customer_id": CUSTOMER_B_UID, "reason": "x"},
+    )
+
+    assert response.status_code == status.HTTP_409_CONFLICT
+    assert db_session.query(Escalation).count() == 1
 
 @pytest.mark.asyncio
 async def test_get_agent_token_success(async_client, db_session):

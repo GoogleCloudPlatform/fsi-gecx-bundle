@@ -64,6 +64,14 @@ def before_tool_callback(tool, input, callback_context):
     invocation_id = str(callback_context.invocation_id or "")
     if (
         tool_name.endswith("transfer_to_agent")
+        and str(input.get("agent_name") or "") == "Human Escalation Agent"
+    ):
+        # Reaching a human is never gated, not even by a pending proposal.
+        # Banking disposes of that proposal in the escalation transaction.
+        _clear_closeout_checkpoint(callback_context)
+        return None
+    if (
+        tool_name.endswith("transfer_to_agent")
         and str(input.get("agent_name") or "") == "Session Closeout Agent"
     ):
         if str(callback_context.variables.get("proposal_id") or ""):
