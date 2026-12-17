@@ -387,6 +387,8 @@ async def run_voice_agent_session(room_name: str, customer_id: str, session_id: 
                         payload = {
                             "room_name": room_name,
                             "customer_id": agent_module.active_customer_id_var.get(),
+                            # Banking closes out this session's proposal on handoff.
+                            "support_session_id": session_id,
                             "reason": event_dict.get("reason", "User requested supervisor"),
                             "transcript": conversation_transcript
                         }

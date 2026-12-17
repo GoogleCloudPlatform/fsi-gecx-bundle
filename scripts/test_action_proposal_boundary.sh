@@ -44,6 +44,9 @@ run_banking_contract() {
     tests/test_support_locale.py \
     tests/test_ces_callback_bundle.py \
     tests/test_voice_bidi.py \
+    tests/unit/test_voice_bidi_handoff_runtime.py \
+    tests/test_support_escalations.py \
+    tests/test_escalation_proposal_closeout.py \
     tests/test_voice_diagnostics.py \
     tests/test_voice_language.py \
     tests/test_voice_deployment_contract.py \

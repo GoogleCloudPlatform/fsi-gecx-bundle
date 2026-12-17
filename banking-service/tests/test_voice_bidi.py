@@ -334,3 +334,161 @@ def test_ces_auth_rejects_unsupported_language(validate, session, mock_firebase_
             ws.receive_json()
     assert rejected.value.code == 1008
     session.assert_not_called()
+
+
+# --- VoiceBidiSession terminal loop with fake websockets -------------------
+
+class _FakeClientWebSocket:
+    """Browser side: stays connected and records every frame sent to it."""
+
+    def __init__(self):
+        self.json_frames: list[dict] = []
+        self._closed = asyncio.Event()
+
+    async def receive(self):
+        await self._closed.wait()
+        raise WebSocketDisconnect()
+
+    async def send_json(self, payload):
+        self.json_frames.append(payload)
+
+    async def send_bytes(self, _payload):
+        return None
+
+
+class _FakeGecxWebSocket:
+    """CES side: replays scripted frames, then idles like a lingering socket."""
+
+    def __init__(self, frames):
+        self._frames = frames
+        self.sent: list[str] = []
+
+    async def send(self, message):
+        self.sent.append(message)
+
+    def __aiter__(self):
+        async def frames():
+            for frame in self._frames:
+                yield frame
+            await asyncio.Event().wait()
+
+        return frames()
+
+
+class _Connect:
+    def __init__(self, gecx_ws):
+        self._gecx_ws = gecx_ws
+
+    async def __aenter__(self):
+        return self._gecx_ws
+
+    async def __aexit__(self, *_exc):
+        return False
+
+
+def _loop_bootstrap():
+    return CesSessionBootstrap(
+        support_session_id="support-session-loop",
+        runtime_name="CES_GEMINI_LIVE",
+        runtime_session_id="ces-runtime-loop",
+        customer_identity="borrower-123",
+        customer_id="11111111-1111-1111-1111-111111111111",
+        customer_ref="customer:abc123",
+        reset_generation="0:7",
+        catalog_snapshot_id="catalog-snapshot-1",
+        catalog_content_version="2.1",
+        entry_reason="general_support",
+        has_active_fraud_alert=False,
+        guidance_summary="",
+        ces_app_id="app-loop",
+        ces_version_or_deployment_id="UNPINNED_APP",
+    )
+
+
+async def _run_loop(monkeypatch, frames, provisioner):
+    from services import voice_bidi
+
+    gecx_ws = _FakeGecxWebSocket(frames)
+    client_ws = _FakeClientWebSocket()
+    monkeypatch.setattr(voice_bidi, "CES_TERMINAL_DRAIN_IDLE_SECONDS", 0.01)
+    monkeypatch.setattr(voice_bidi, "get_project_id", lambda: "project-loop")
+    monkeypatch.setattr(voice_bidi, "mint_ces_session_capability", lambda _b: "cap")
+    monkeypatch.setattr(voice_bidi, "provision_gecx_handoff", provisioner)
+    monkeypatch.setattr(voice_bidi.token_manager, "get_token", AsyncMock(return_value="t"))
+    monkeypatch.setattr(voice_bidi.websockets, "connect", lambda *_a, **_k: _Connect(gecx_ws))
+    session = voice_bidi.VoiceBidiSession(
+        user_id="borrower-123",
+        session_id="ces-runtime-loop",
+        websocket=client_ws,
+        gecx_app_id="app-loop",
+        location="us",
+    )
+    session.bootstrap = _loop_bootstrap()
+    session.customer_id = session.bootstrap.customer_id
+    await asyncio.wait_for(session._run_pipeline(), timeout=5)
+    return [
+        frame for frame in client_ws.json_frames
+        if frame.get("type") in {"SESSION_END", "SESSION_ESCALATED", "ERROR"}
+    ]
+
+
+_TURN_DONE = json.dumps({"sessionOutput": {"text": "Transferring you now.", "turnCompleted": True}})
+_ESCALATED = json.dumps(
+    {"endSession": {"metadata": {"session_escalated": True, "reason": "escalate_to_human"}}}
+)
+_NORMAL_END = json.dumps({"endSession": {"metadata": {"reason": "customer_query_ended"}}})
+_MALFORMED = "{not json"
+
+
+def _unexpected_provisioner(*_args):
+    raise AssertionError("a normal closeout must not provision a handoff")
+
+
+async def test_normal_end_session_that_errors_while_draining_still_ends_cleanly(monkeypatch):
+    terminal = await _run_loop(monkeypatch, [_NORMAL_END, _MALFORMED], _unexpected_provisioner)
+
+    assert terminal == [{"type": "SESSION_END", "reason": "CES_END_SESSION"}]
+
+
+async def test_escalation_that_errors_while_draining_reports_handoff_failure(monkeypatch):
+    terminal = await _run_loop(monkeypatch, [_ESCALATED, _MALFORMED], _unexpected_provisioner)
+
+    assert terminal == [
+        {
+            "type": "ERROR",
+            "message": "Unable to transfer to a human specialist right now. Please try again.",
+        },
+        {"type": "SESSION_END", "reason": "HANDOFF_PROVISIONING_FAILED"},
+    ]
+
+
+async def test_escalation_provisions_with_the_trusted_support_session(monkeypatch):
+    calls = []
+
+    def provisioner(customer_id, session_id, support_session_id, reason, transcript):
+        calls.append((customer_id, session_id, support_session_id, reason))
+        return SimpleNamespace(
+            escalation_id="esc-1", room_name="room-1", livekit_token="jwt-1"
+        )
+
+    terminal = await _run_loop(monkeypatch, [_ESCALATED, _TURN_DONE], provisioner)
+
+    assert calls == [(
+        "11111111-1111-1111-1111-111111111111",
+        "ces-runtime-loop",
+        "support-session-loop",
+        "escalate_to_human",
+    )]
+    assert [frame["type"] for frame in terminal] == ["SESSION_ESCALATED"]
+    assert terminal[0]["escalation_id"] == "esc-1"
+
+
+async def test_failed_handoff_is_reported_once_and_not_repeated(monkeypatch):
+    def provisioner(*_args):
+        raise RuntimeError("insert failed [parameters: transcript]")
+
+    terminal = await _run_loop(monkeypatch, [_ESCALATED, _TURN_DONE], provisioner)
+
+    assert [frame.get("reason") for frame in terminal] == [
+        None, "HANDOFF_PROVISIONING_FAILED"
+    ]

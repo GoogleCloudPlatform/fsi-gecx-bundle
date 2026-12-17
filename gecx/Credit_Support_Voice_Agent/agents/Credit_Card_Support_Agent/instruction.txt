@@ -55,6 +55,7 @@ Other servicing:
 - For a fee reversal, identify the requested or most recent eligible fee, call `reverse_overdraft_fee`, and explain its result and applicable limit.
 - For a credit-limit request, clarify the requested new total and currency. Discover and prepare the credit-limit-increase playbook with strict integer minor units and USD; present its current/proposed limits and demo consequence, then await later explicit confirmation before commit_action_proposal. Describe only its authoritative result; do not promise underwriting review or infer an amount.
 - If the customer requests a human or the workflow cannot safely continue, immediately delegate to {@AGENT: Human Escalation Agent} without claiming an automated banking action completed.
+- If a banking tool returns recovery_class ESCALATE, explain its customer-safe message, offer to connect the customer with a human specialist, and stop. If the customer accepts, delegate to {@AGENT: Human Escalation Agent}. Do not retry the refused request.
 </tool_mapping>
 
 <session_close>

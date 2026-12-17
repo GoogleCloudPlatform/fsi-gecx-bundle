@@ -14,8 +14,10 @@
 
 import os
 import logging
+import uuid
 from typing import List, Dict, Any
 from fastapi import HTTPException
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from livekit import api as lk_api
 
@@ -24,6 +26,8 @@ from models.ces_escalation import GecxHandoffRoomGrant
 from models.support import Escalation
 from repositories.accounts import AccountsRepository
 from repositories.support import SupportRepository
+from services.action_proposals import ActionProposalService
+from services.proposal_lifecycle import ProposalScopeError
 from utils.ces_escalation_parser import (
     DEFAULT_ESCALATION_REASON,
     build_gecx_handoff_room_name,
@@ -37,6 +41,11 @@ logger = logging.getLogger(__name__)
 
 LIVEKIT_API_KEY = os.getenv("LIVEKIT_API_KEY", "devkey")
 LIVEKIT_API_SECRET = os.getenv("LIVEKIT_API_SECRET", "secret")
+CLOSEOUT_FAILED_HANDOFF = {"disposition": "CLOSEOUT_FAILED"}
+
+
+class HandoffRoomConflictError(RuntimeError):
+    """A PENDING escalation for this handoff room belongs to another customer."""
 
 
 class SupportService:
@@ -57,6 +66,7 @@ class SupportService:
                 "reason": esc.reason,
                 "status": esc.status,
                 "transcript": esc.transcript,
+                "proposal": esc.proposal_handoff,
                 "created_at": esc.created_at.isoformat() if esc.created_at else None
             } for esc in escalations
         ]
@@ -167,20 +177,43 @@ class SupportService:
                 else:
                     raise HTTPException(status_code=404, detail="Escalation ID not found to update.")
             else:
+                existing = self._pending_for_room(payload.room_name, payload.customer_id)
+                if existing is not None:
+                    return {"status": "SUCCESS", "escalation_id": existing.id}
+                proposal_id, proposal_handoff = self._close_out_proposal(
+                    payload.customer_id, payload.support_session_id
+                )
                 escalation = Escalation(
                     room_name=payload.room_name,
                     customer_id=payload.customer_id,
                     reason=payload.reason,
                     status="PENDING",
-                    transcript=payload.transcript
+                    transcript=payload.transcript,
+                    proposal_id=proposal_id,
+                    proposal_handoff=proposal_handoff,
                 )
-                self.repo.save(escalation)
-                self.db.commit()
+                try:
+                    self.repo.save(escalation)
+                    self.db.commit()
+                except IntegrityError:
+                    self.db.rollback()
+                    existing = self._pending_for_room(
+                        payload.room_name, payload.customer_id
+                    )
+                    if existing is None:
+                        raise
+                    return {"status": "SUCCESS", "escalation_id": existing.id}
                 logger.info(
                     "Created new support escalation escalation_ref=%s",
                     stable_log_reference(escalation.id, "escalation"),
                 )
                 return {"status": "SUCCESS", "escalation_id": escalation.id}
+        except HandoffRoomConflictError:
+            self.db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail="A pending escalation for this room belongs to another customer.",
+            )
         except Exception as exc:
             if isinstance(exc, HTTPException):
                 raise exc
@@ -243,37 +276,109 @@ class SupportService:
             )
             raise HTTPException(status_code=500, detail="Database write error.")
 
+    def _pending_for_room(self, room_name: str, customer_id: str) -> Escalation | None:
+        """Return this customer's PENDING escalation for the room, failing closed
+        when the room's pending escalation belongs to someone else."""
+        existing: Escalation | None = self.repo.get_pending_by_room(room_name)
+        if existing is None or existing.customer_id == customer_id:
+            return existing
+        logger.error(
+            "Handoff room already pending for another customer room_ref=%s "
+            "customer_ref=%s escalation_ref=%s",
+            stable_log_reference(room_name, "room"),
+            stable_log_reference(customer_id, "customer"),
+            stable_log_reference(existing.id, "escalation"),
+        )
+        raise HandoffRoomConflictError("Handoff room belongs to another customer.")
+
+    def _close_out_proposal(
+        self, customer_identity: str, support_session_id: str | None
+    ) -> tuple[Any, dict[str, Any] | None]:
+        """Disposition the session's proposal inside the escalation transaction.
+
+        Runs in a SAVEPOINT so a close-out failure never blocks reaching a
+        human: its partial changes roll back, the escalation records
+        CLOSEOUT_FAILED and the proposal falls back to its expiry.
+        """
+        if not support_session_id:
+            return None, None
+        try:
+            with self.db.begin_nested():
+                proposals = ActionProposalService(self.db)
+                try:
+                    customer_id = proposals._resolve_customer_id(customer_identity)
+                except ProposalScopeError:
+                    # Not a banking customer, so no proposal can exist.
+                    return None, None
+                handoff = proposals.close_out_for_escalation(
+                    customer_id=customer_id,
+                    support_session_id=support_session_id,
+                )
+        except Exception as exc:
+            logger.error(
+                "Proposal close-out failed during escalation error_type=%s "
+                "support_session_ref=%s",
+                type(exc).__name__,
+                stable_log_reference(support_session_id, "support-session"),
+            )
+            return None, dict(CLOSEOUT_FAILED_HANDOFF)
+        if handoff is None:
+            return None, None
+        return uuid.UUID(handoff["proposal_id"]), handoff
+
     def create_gecx_handoff(
         self,
         customer_id: str,
         session_id: str,
+        support_session_id: str,
         reason: str,
         transcript: list[dict[str, str]],
     ) -> GecxHandoffRoomGrant:
-        """Mint a LiveKit token first, then idempotently persist a PENDING escalation."""
+        """Mint a LiveKit token, then idempotently persist a PENDING escalation.
+
+        The escalation and the disposition of the support session's proposal
+        commit together. A retry for the same room and customer returns the
+        existing escalation; a room pending for another customer is refused.
+        """
         room_name: str = build_gecx_handoff_room_name(session_id)
         livekit_token: str = mint_gecx_handoff_token(
             customer_id, room_name, LIVEKIT_API_KEY, LIVEKIT_API_SECRET, 15
         )
-        existing: Escalation | None = self.repo.get_pending_by_room(room_name)
-        if existing is not None and existing.customer_id == customer_id:
+
+        def grant(escalation: Escalation) -> GecxHandoffRoomGrant:
             return GecxHandoffRoomGrant(
-                escalation_id=str(existing.id),
+                escalation_id=str(escalation.id),
                 room_name=room_name,
                 livekit_token=livekit_token,
             )
+
+        existing = self._pending_for_room(room_name, customer_id)
+        if existing is not None:
+            return grant(existing)
         cleaned_reason: str = sanitize_escalation_reason(reason) or DEFAULT_ESCALATION_REASON
         cleaned_transcript: list[dict[str, str]] = sanitize_act1_transcript(transcript)
-        escalation: Escalation = Escalation(
-            room_name=room_name,
-            customer_id=customer_id,
-            reason=cleaned_reason,
-            status="PENDING",
-            transcript=cleaned_transcript,
-        )
         try:
+            proposal_id, proposal_handoff = self._close_out_proposal(
+                customer_id, support_session_id
+            )
+            escalation: Escalation = Escalation(
+                room_name=room_name,
+                customer_id=customer_id,
+                reason=cleaned_reason,
+                status="PENDING",
+                transcript=cleaned_transcript,
+                proposal_id=proposal_id,
+                proposal_handoff=proposal_handoff,
+            )
             self.repo.save(escalation)
             self.db.commit()
+        except IntegrityError:
+            # A concurrent handoff for this room won the pending-room index.
+            self.db.rollback()
+            existing = self._pending_for_room(room_name, customer_id)
+            if existing is None:
+                raise
+            return grant(existing)
         except Exception as exc:
             self.db.rollback()
             logger.error(
@@ -281,8 +386,4 @@ class SupportService:
                 type(exc).__name__,
             )
             raise
-        return GecxHandoffRoomGrant(
-            escalation_id=str(escalation.id),
-            room_name=room_name,
-            livekit_token=livekit_token,
-        )
+        return grant(escalation)

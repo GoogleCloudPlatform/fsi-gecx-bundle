@@ -1226,7 +1226,7 @@ resource "google_cloud_run_v2_job" "db_reconcile_job" {
         }
         env {
           name  = "EXPECTED_ALEMBIC_REVISION"
-          value = "a3f8c1d5e902"
+          value = "b7e3c9d1f402"
         }
       }
       vpc_access {

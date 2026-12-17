@@ -47,6 +47,7 @@ import {
   completeEscalation
 } from '../utils/api.js';
 import { DataChannelEvent } from '../utils/constants.js';
+import { describeEscalationOffer } from '../utils/escalationProposalContext.js';
 import LiveTranscriptPane from './agent-assist/LiveTranscriptPane.jsx';
 import CompanionAssistPanel from './agent-assist/CompanionAssistPanel.jsx';
 import InboundQueuePanel from './agent-assist/InboundQueuePanel.jsx';
@@ -64,6 +65,7 @@ export default function AgentSupportDashboard() {
   const [domReady, setDomReady] = useState(false);
   const [escalations, setEscalations] = useState([]);
   const [selectedEscalation, setSelectedEscalation] = useState(null);
+  const escalationOffer = describeEscalationOffer(selectedEscalation?.proposal);
   const [isInfoModalOpen, setIsInfoModalOpen] = useState(false);
   
   const [isConnected, setIsConnected] = useState(false);
@@ -487,6 +489,7 @@ export default function AgentSupportDashboard() {
                     <div>
                       <h3 className="text-lg font-bold text-slate-900 dark:text-slate-200">Session Context: {selectedEscalation.customer_id}</h3>
                       <p className="text-xs text-indigo-600 dark:text-indigo-400 mt-0.5 font-semibold">Escalation Reason: {selectedEscalation.reason}</p>
+                      {escalationOffer && <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">Offer at handoff: {escalationOffer}</p>}
                     </div>
                     {!isConnected ? (
                       <AnalyticsButton
@@ -575,6 +578,7 @@ export default function AgentSupportDashboard() {
                   <div>
                     <h3 className="text-lg font-bold text-slate-900 dark:text-slate-200">Session Context: {selectedEscalation.customer_id}</h3>
                     <p className="text-xs text-indigo-600 dark:text-indigo-400 mt-0.5 font-semibold">Escalation Reason: {selectedEscalation.reason}</p>
+                    {escalationOffer && <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">Offer at handoff: {escalationOffer}</p>}
                   </div>
                   {!isConnected ? (
                     <AnalyticsButton

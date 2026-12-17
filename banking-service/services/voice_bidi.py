@@ -354,11 +354,11 @@ class VoiceBidiSession:
                         and "disconnect" not in str(ex)
                         and "receive" not in str(ex)
                     ):
-                        logger.error(f"RuntimeError in WebSocket read_client: {ex}")
+                        logger.error("RuntimeError in WebSocket read_client error_type=%s", type(ex).__name__)
                     else:
                         logger.debug("Client browser disconnected.")
                 except Exception as ex:
-                    logger.error(f"Error in WebSocket read_client: {ex}")
+                    logger.error("Error in WebSocket read_client error_type=%s", type(ex).__name__)
                 finally:
                     await self.client_to_gecx_queue.put(None)
 
@@ -404,7 +404,7 @@ class VoiceBidiSession:
                                 speech_active = False
                                 quiet_frames = 0
                 except Exception as ex:
-                    logger.error(f"Error in send_to_gecx: {ex}")
+                    logger.error("Error in send_to_gecx error_type=%s", type(ex).__name__)
 
             # Task C: Read text and audio frames from Google GECX API
             async def read_from_gecx():
@@ -547,7 +547,7 @@ class VoiceBidiSession:
                         if provider_end_received.is_set() and turn_completed:
                             terminal_attempted = True
                             session_end_forwarded = True
-                            await emit_terminal_voice_event(self.gecx_to_client_queue, end_signal, self.customer_id, self.session_id, app_id, list(act1_transcript), provision_gecx_handoff)
+                            await emit_terminal_voice_event(self.gecx_to_client_queue, end_signal, self.customer_id, self.session_id, self.bootstrap.support_session_id, app_id, list(act1_transcript), provision_gecx_handoff)
                             break
                         if "goAway" in response or "go_away" in response:
                             transport_stats["provider_end_signal"] = "go_away"
@@ -559,13 +559,21 @@ class VoiceBidiSession:
                     if provider_end_received.is_set() and not terminal_attempted:
                         terminal_attempted = True
                         session_end_forwarded = True
-                        await emit_terminal_voice_event(self.gecx_to_client_queue, end_signal, self.customer_id, self.session_id, app_id, list(act1_transcript), provision_gecx_handoff)
+                        await emit_terminal_voice_event(self.gecx_to_client_queue, end_signal, self.customer_id, self.session_id, self.bootstrap.support_session_id, app_id, list(act1_transcript), provision_gecx_handoff)
                 except Exception as ex:
-                    logger.error(f"Error in read_from_gecx: {ex}")
+                    # Exception text can carry SQL parameters (transcript, customer ID).
+                    logger.error("Error in read_from_gecx error_type=%s", type(ex).__name__)
                     if provider_end_received.is_set() and not session_end_forwarded:
                         session_end_forwarded = True
-                        for failure_event in build_handoff_failure_events():
-                            await self.gecx_to_client_queue.put(failure_event)
+                        # Only an escalation attempted a handoff; a normal
+                        # closeout that fails while draining still ends cleanly.
+                        terminal_events = (
+                            build_handoff_failure_events()
+                            if end_signal.session_escalated
+                            else [{"type": "SESSION_END", "reason": "CES_END_SESSION"}]
+                        )
+                        for terminal_event in terminal_events:
+                            await self.gecx_to_client_queue.put(terminal_event)
                 finally:
                     try:
                         finished_at = time.monotonic()
@@ -628,7 +636,7 @@ class VoiceBidiSession:
 
                         self.gecx_to_client_queue.task_done()
                 except Exception as ex:
-                    logger.error(f"Error in send_to_client: {ex}")
+                    logger.error("Error in send_to_client error_type=%s", type(ex).__name__)
 
             # Task E: Send keep-alive heartbeats to client
             async def send_pings():

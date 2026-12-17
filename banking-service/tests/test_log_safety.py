@@ -31,6 +31,9 @@ class _FakeDb:
 
 
 class _FakeSupportRepository:
+    def get_pending_by_room(self, _room_name):
+        return None
+
     def save(self, escalation):
         escalation.id = "escalation-secret-123"
         return escalation
@@ -57,6 +60,7 @@ def test_escalation_logging_omits_customer_transcript_and_room(caplog):
         customer_id="customer-sensitive-789",
         reason="Customer disclosed a sensitive dispute",
         transcript=[{"text": "My card number is sensitive"}],
+        support_session_id=None,
     )
 
     with caplog.at_level(logging.INFO, logger="services.support"):
