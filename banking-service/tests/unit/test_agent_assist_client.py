@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 import importlib.util
 import json
+import logging
 from pathlib import Path
 from types import ModuleType
 
@@ -200,19 +201,84 @@ def test_poll_omits_return_immediately_treats_504_as_empty_and_defers_nack_once(
 
 
 # Covers: PR334-SF5-TypedUpstreamErrorNoBodyLeak
-def test_client_raises_typed_upstream_error_without_leaking_response_body() -> None:
+def test_client_raises_typed_upstream_error_without_leaking_response_body(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING, logger="services.companion_client")
     session_500 = _RecordingHttpSession([_StubHttpResponse(500, {}, "SECRET_INTERNAL_STACKTRACE")])
     client_500 = DialogflowCompanionClient(_runtime_config(), session_500)
     with pytest.raises(CompanionUpstreamError) as exc_info:
         client_500.complete_conversation("projects/demo-proj/locations/global/conversations/c1")
     assert exc_info.value.status_code == 500
     assert "SECRET_INTERNAL_STACKTRACE" not in str(exc_info.value)
+    assert "SECRET_INTERNAL_STACKTRACE" not in caplog.text
+    assert "complete conversation" in caplog.text and "500" in caplog.text
 
     session_net = _RecordingHttpSession([requests.ConnectionError("socket reset")])
     client_net = DialogflowCompanionClient(_runtime_config(), session_net)
     with pytest.raises(CompanionUpstreamError) as net_exc:
         client_net.complete_conversation("projects/demo-proj/locations/global/conversations/c1")
     assert net_exc.value.status_code == 503
+
+
+# Covers: Issue337-Task3AndTask4-NackTransportFailureDoesNotDiscardGuidanceAndNoBodyLog
+def test_poll_returns_acked_guidance_when_deferred_nack_fails_without_logging_body(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING, logger="services.companion_client")
+    conv_a: str = "projects/demo-proj/locations/global/conversations/cA"
+    conv_b: str = "projects/demo-proj/locations/global/conversations/cB"
+    b_entry: dict[str, object] = {
+        "ackId": "ack-b",
+        "message": {"messageId": "m-b", "data": _b64_payload({"conversation": conv_b})},
+    }
+    a_payload: dict[str, object] = {
+        "conversation": conv_a,
+        "suggestionResults": [
+            {
+                "generateCompanionSuggestionsResponse": {
+                    "companionSuggestion": {
+                        "guidances": [
+                            {
+                                "displayTitle": "Reg E SOP",
+                                "suggestedAction": "Freeze card.",
+                                "suggestedReply": "Under Reg E...",
+                            }
+                        ]
+                    }
+                }
+            }
+        ],
+    }
+    a_entry: dict[str, object] = {
+        "ackId": "ack-a",
+        "message": {"messageId": "m-a", "data": _b64_payload(a_payload)},
+    }
+    session = _RecordingHttpSession(
+        [
+            _StubHttpResponse(200, {}, ""),
+            _StubHttpResponse(200, {"receivedMessages": [b_entry]}, ""),
+            _StubHttpResponse(200, {"receivedMessages": [a_entry]}, ""),
+            _StubHttpResponse(200, {}, ""),
+            requests.ConnectionError("nack socket reset"),
+        ]
+    )
+    client = DialogflowCompanionClient(_runtime_config(), session)
+    cards, reply, ids = client.send_participant_message(
+        conv_a, "END_USER", f"{conv_a}/participants/eu1", "Unauthorized charge!"
+    )
+    assert len(cards) == 1 and cards[0].suggested_action_key == "freeze_card"
+    assert reply == "Under Reg E..." and ids == ["m-a"]
+    assert "Pub/Sub modifyAckDeadline" in caplog.text and "503" in caplog.text
+
+    caplog.clear()
+    nack_http_err_session = _RecordingHttpSession(
+        [_StubHttpResponse(500, {}, "SENSITIVE_PUBSUB_BODY")]
+    )
+    nack_client = DialogflowCompanionClient(_runtime_config(), nack_http_err_session)
+    nack_client._nack_messages(["ack-x"])
+    assert "SENSITIVE_PUBSUB_BODY" not in caplog.text
+    assert "Pub/Sub modifyAckDeadline" in caplog.text and "500" in caplog.text
 
 
 # Covers: PR334-SF7-And-337Nit4-SyncScriptDetachAndTimeout

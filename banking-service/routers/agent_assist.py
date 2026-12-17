@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Annotated
 
@@ -51,12 +52,18 @@ from utils.auth import require_support_staff
 from utils.database import get_db
 
 router: APIRouter = APIRouter(prefix="/agent-assist", tags=["Agent Assist"])
+LOGGER: logging.Logger = logging.getLogger(__name__)
 
 _UUID_RE: re.Pattern[str] = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
 _ALLOWED_PARTICIPANT_ROLES: frozenset[str] = frozenset({"END_USER", "HUMAN_AGENT"})
+_MAX_TURN_AUTHOR_CHARS: int = 32
 _MAX_TURN_TEXT_CHARS: int = 1000
+_TURN_FIELD_LIMITS: dict[str, int] = {
+    "author": _MAX_TURN_AUTHOR_CHARS,
+    "text": _MAX_TURN_TEXT_CHARS,
+}
 
 
 def get_agent_assist_enabled() -> bool:
@@ -71,7 +78,11 @@ def get_enabled_runtime_config() -> AgentAssistRuntimeConfig:
     try:
         return load_agent_assist_config_from_env(require_profile_id=True)
     except ValueError as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        LOGGER.error(
+            "Agent Assist runtime configuration failed error_type=%s",
+            type(exc).__name__,
+        )
+        raise HTTPException(status_code=500, detail="Agent Assist is misconfigured.") from exc
 
 
 def get_companion_client(
@@ -135,7 +146,11 @@ def _lookup_customer_crm_summary(db: Session, customer_id: str, reason: str) -> 
 
 def _cap_turn_texts(raw_turns: list[dict[str, str]]) -> list[dict[str, str]]:
     return [
-        {str(k): (str(v)[:_MAX_TURN_TEXT_CHARS] if k == "text" else str(v)) for k, v in item.items()}
+        {
+            key: str(item[key])[:max_len]
+            for key, max_len in _TURN_FIELD_LIMITS.items()
+            if key in item
+        }
         for item in raw_turns
     ]
 

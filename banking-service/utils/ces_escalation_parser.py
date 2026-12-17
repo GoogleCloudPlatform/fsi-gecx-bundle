@@ -28,24 +28,102 @@ MAX_ESCALATION_REASON_LENGTH: int = 64
 DEFAULT_ESCALATION_REASON: str = "escalate_to_human"
 MAX_ACT1_TRANSCRIPT_TURNS: int = 60
 MAX_ACT1_TURN_CHARS: int = 500
+_ALLOWED_TRANSCRIPT_AUTHORS: frozenset[str] = frozenset({"user", "agent", "system"})
 
 _CONTROL_CHAR_RE: re.Pattern[str] = re.compile(r"[\x00-\x1f\x7f]+")
-_GROUPED_CARD_RE: re.Pattern[str] = re.compile(r"(?<!\d)(?:\d{4}[\s-]){2,3}\d{4,7}(?!\d)")
-_PLAIN_CARD_RE: re.Pattern[str] = re.compile(r"(?<!\d)\d{12,19}(?!\d)")
-_SSN_RE: re.Pattern[str] = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
+_WHITESPACE_RE: re.Pattern[str] = re.compile(r"\s+")
+_CARD_CANDIDATE_RE: re.Pattern[str] = re.compile(
+    r"(?<!\d)\d+(?:(?: ?[-\u2010-\u2015] ?|[ ./])\d+)*(?!\d)"
+)
+_CARD_SEP_SPLIT_RE: re.Pattern[str] = re.compile(r"( ?[-\u2010-\u2015] ?|[ ./])")
+_GROUPED_CARD_RE: re.Pattern[str] = re.compile(
+    r"(?<!\d)(?:\d{4}[\s-]){2,3}\d{4,7}(?!\d)"
+)
+_SSN_RE: re.Pattern[str] = re.compile(
+    r"(?<!\d)\d{3}(?: ?[-\u2010-\u2015] ?|[ .])\d{2}(?: ?[-\u2010-\u2015] ?|[ .])\d{4}(?!\d)"
+)
 _LABELED_SECRET_RE: re.Pattern[str] = re.compile(
-    r"(?i)\b(?:cvv|cvc|security\s+code|pin|ssn)\s*(?:is|:|#)?\s*\d{3,6}\b"
+    r"(?i)(\b(?:cvv2?|cvc2?|security code|code on the back|pin(?: number)?)\b[^\[\]\d]{0,25}?)(?<!\d)\d(?:[ .-]?\d){2,5}(?!\d)(?![ .-]?\d)"
+)
+_SPOKEN_DIGIT_WORD: str = r"(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)"
+_SPOKEN_DIGITS_RE: re.Pattern[str] = re.compile(
+    rf"(?i)\b{_SPOKEN_DIGIT_WORD}(?:[\s,-]+{_SPOKEN_DIGIT_WORD}){{5,}}\b"
 )
 _LONG_DIGITS_RE: re.Pattern[str] = re.compile(r"(?<!\d)\d{5,}(?!\d)")
-_WHITESPACE_RE: re.Pattern[str] = re.compile(r"\s+")
+
+
+def _passes_luhn(digits: str) -> bool:
+    total: int = 0
+    for idx, ch in enumerate(reversed(digits)):
+        val: int = int(ch)
+        if idx % 2 == 1:
+            val *= 2
+            if val > 9:
+                val -= 9
+        total += val
+    return total % 10 == 0
+
+
+def _mask_card_match(match: re.Match[str]) -> str:
+    span_text: str = match.group(0)
+    parts: list[str] = _CARD_SEP_SPLIT_RE.split(span_text)
+    digit_groups: list[str] = parts[0::2]
+    total_digits: int = sum(len(group) for group in digit_groups)
+    if total_digits < 13:
+        return span_text
+
+    if 13 <= total_digits <= 19:
+        joined: str = "".join(digit_groups)
+        all_single_digits: bool = len(digit_groups) >= 13 and all(
+            len(group) == 1 for group in digit_groups
+        )
+        if all_single_digits or _passes_luhn(joined):
+            return "[REDACTED-CARD]"
+
+    if len(digit_groups) == 1:
+        return span_text
+
+    out: list[str] = []
+    idx: int = 0
+    group_count: int = len(digit_groups)
+    while idx < group_count:
+        acc_digits: str = ""
+        all_single: bool = True
+        best_end: int | None = None
+        for end in range(idx, group_count):
+            acc_digits += digit_groups[end]
+            if len(digit_groups[end]) != 1:
+                all_single = False
+            digit_len: int = len(acc_digits)
+            if digit_len > 19:
+                break
+            if 13 <= digit_len <= 19 and (
+                (all_single and (end - idx + 1) >= 13) or _passes_luhn(acc_digits)
+            ):
+                best_end = end + 1
+        if best_end is not None:
+            out.append("[REDACTED-CARD]")
+            idx = best_end
+            if idx < group_count:
+                out.append(parts[2 * idx - 1])
+        else:
+            out.append(digit_groups[idx])
+            if idx + 1 < group_count:
+                out.append(parts[2 * idx + 1])
+            idx += 1
+    return "".join(out)
 
 
 def _mask_sensitive_text(raw_text: str) -> str:
+    # Collapse all control characters and Unicode whitespace before masking so
+    # double spaces or non-breaking spaces cannot split patterns apart.
     cleaned: str = _CONTROL_CHAR_RE.sub(" ", raw_text)
+    cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
+    cleaned = _CARD_CANDIDATE_RE.sub(_mask_card_match, cleaned)
     cleaned = _GROUPED_CARD_RE.sub("[REDACTED-NUMBER]", cleaned)
-    cleaned = _PLAIN_CARD_RE.sub("[REDACTED-NUMBER]", cleaned)
     cleaned = _SSN_RE.sub("[REDACTED-SSN]", cleaned)
-    cleaned = _LABELED_SECRET_RE.sub("[REDACTED-SECRET]", cleaned)
+    cleaned = _LABELED_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _SPOKEN_DIGITS_RE.sub("[REDACTED-NUMBER]", cleaned)
     cleaned = _LONG_DIGITS_RE.sub("[REDACTED-DIGITS]", cleaned)
     return _WHITESPACE_RE.sub(" ", cleaned).strip()
 
@@ -67,7 +145,10 @@ def sanitize_act1_transcript(turns: list[dict[str, str]]) -> list[dict[str, str]
         cleaned_text: str = sanitize_transcript_text(str(turn.get("text") or ""))
         if not cleaned_text:
             continue
-        cleaned_author: str = str(turn.get("author") or "").strip() or "user"
+        raw_author: str = str(turn.get("author") or "").strip().lower()
+        cleaned_author: str = (
+            raw_author if raw_author in _ALLOWED_TRANSCRIPT_AUTHORS else "system"
+        )
         sanitized.append({"author": cleaned_author, "text": cleaned_text})
     return sanitized[-MAX_ACT1_TRANSCRIPT_TURNS:]
 
