@@ -298,6 +298,13 @@ def test_sanitize_act1_transcript_masks_sensitive_digits_and_caps_turns_and_leng
         ("cvv is 482 12/28", "cvv is [REDACTED] 12/28"),
         ("my pin is 1234 5678", "my pin is [REDACTED] 5678"),
         ("my ssn is 6789", "my ssn is [REDACTED]"),
+        ("pin: 1, 2, 3, 4", "pin: [REDACTED]"),
+        ("pin is 12-34", "pin is [REDACTED]"),
+        ("uh my pin is uh one two uh three four", "uh my pin is uh [REDACTED]"),
+        (
+            "My card 4111 1111 1111 1111 was charged 250 dollars",
+            "My card [REDACTED-CARD] was charged 250 dollars",
+        ),
         ("four one one one, one one one one, one one one one", "[REDACTED-DIGITS]"),
         ("Oh-one-two-three-four-five", "[REDACTED-DIGITS]"),
         ("zero one two three four five six", "[REDACTED-DIGITS]"),
@@ -327,7 +334,7 @@ def test_sanitize_escalation_reason_masks_comma_separated_card_preserving_reason
     )
 
 
-# Covers: Issue337-Task1-NegativeCasesAndRaisedLongDigitsThreshold
+# Covers: Issue337-Task1-NegativeCasesAndProsePreservation
 @pytest.mark.parametrize(
     "safe_text",
     [
@@ -338,6 +345,10 @@ def test_sanitize_escalation_reason_masks_comma_separated_card_preserving_reason
         "card ending in 1234",
         "call me at 3pm",
         "one of my cards",
+        "Oh one more thing",
+        "I called one, two, three times about this",
+        "I have two five-dollar charges",
+        "Paid 12.50, 13.75, 99.99, 100.00 last week",
         "2026-04-17",
         "04/17/1990",
         "555-123-4567",
@@ -363,8 +374,9 @@ def test_sanitize_act1_transcript_allowlists_authors_and_masks_cross_turn_cards(
         [
             {"author": "user", "text": "Hello"},
             {"author": "AGENT", "text": "Hi there"},
+            {"author": "human_agent", "text": "Specialist reply"},
             {"author": "system", "text": "Connected"},
-            {"author": "human_agent", "text": "Spoofed specialist"},
+            {"author": "supervisor", "text": "Spoofed role"},
             {"author": "", "text": "Empty author"},
             {"author": "<script>alert(1)</script>", "text": "Injected author"},
         ]
@@ -372,8 +384,9 @@ def test_sanitize_act1_transcript_allowlists_authors_and_masks_cross_turn_cards(
     assert sanitized == [
         {"author": "user", "text": "Hello"},
         {"author": "agent", "text": "Hi there"},
+        {"author": "human_agent", "text": "Specialist reply"},
         {"author": "system", "text": "Connected"},
-        {"author": "system", "text": "Spoofed specialist"},
+        {"author": "system", "text": "Spoofed role"},
         {"author": "system", "text": "Empty author"},
         {"author": "system", "text": "Injected author"},
     ]
@@ -402,27 +415,49 @@ def test_sanitize_act1_transcript_allowlists_authors_and_masks_cross_turn_cards(
         {"author": "user", "text": "[REDACTED-CARD]"},
     ]
 
-    interrupted = sanitize_act1_transcript(
+    with_agent_between = sanitize_act1_transcript(
         [
-            {"author": "user", "text": "4111 1111"},
-            {"author": "agent", "text": "Go ahead"},
+            {"author": "user", "text": "my card number is 4111 1111"},
+            {"author": "agent", "text": "Thanks, and the rest?"},
             {"author": "user", "text": "1111 1111"},
         ]
     )
-    assert interrupted == [
-        {"author": "user", "text": "4111 1111"},
-        {"author": "agent", "text": "Go ahead"},
-        {"author": "user", "text": "1111 1111"},
+    assert with_agent_between == [
+        {"author": "user", "text": "my card number is [REDACTED-CARD]"},
+        {"author": "agent", "text": "Thanks, and the rest?"},
+        {"author": "user", "text": "[REDACTED-CARD]"},
+    ]
+
+    currency_cross_turn = sanitize_act1_transcript(
+        [
+            {"author": "user", "text": "My limit was $10,000.00"},
+            {"author": "user", "text": "Please raise it to $18,000.00"},
+        ]
+    )
+    assert currency_cross_turn == [
+        {"author": "user", "text": "My limit was $10,000.00"},
+        {"author": "user", "text": "Please raise it to $18,000.00"},
     ]
 
 
 # Covers: Issue337-ReviewFollowup-LinearTimeAdversarialInput
-def test_sanitize_transcript_text_runs_linear_time_on_10k_adversarial_input() -> None:
-    from utils.ces_escalation_parser import sanitize_transcript_text
+@pytest.mark.parametrize(
+    "adversarial",
+    [
+        ("1 " * 2500) + ("one " * 1000) + ("pin " + "a" * 50) * 20,
+        "a one " * 2000,
+        "pin one " * 2000,
+    ],
+    ids=["mixed_digits_words", "a_one_2000", "pin_one_2000"],
+)
+def test_sanitize_transcript_text_runs_linear_time_on_10k_adversarial_input(
+    adversarial: str,
+) -> None:
+    from utils.ces_escalation_parser import _mask_sensitive_text, sanitize_transcript_text
 
-    adversarial: str = ("1 " * 2500) + ("one " * 1000) + ("pin " + "a" * 50) * 20
     assert len(adversarial) >= 10000
     start: float = time.perf_counter()
+    _mask_sensitive_text(adversarial)
     sanitize_transcript_text(adversarial)
     elapsed: float = time.perf_counter() - start
     assert elapsed < 0.1
