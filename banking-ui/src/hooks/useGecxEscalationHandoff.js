@@ -18,7 +18,11 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Room, RoomEvent } from 'livekit-client';
 import useBrowserSpeechRecognition from './useBrowserSpeechRecognition.js';
 import { abandonEscalation } from '../utils/agentAssistApi.js';
-import { appendLiveTranscriptEntry, isAttemptCurrent } from '../utils/agentAssistHelpers.js';
+import {
+  appendLiveTranscriptEntry,
+  claimPendingEscalationId,
+  isAttemptCurrent,
+} from '../utils/agentAssistHelpers.js';
 import { DataChannelEvent } from '../utils/constants.js';
 import { microphoneConstraints, microphoneErrorMessage } from '../utils/gecxAudio.js';
 import { mergeGecxTranscript } from '../utils/gecxTranscript.js';
@@ -66,10 +70,8 @@ export default function useGecxEscalationHandoff({
   }, []);
 
   const abandonPendingEscalationIfUnjoined = useCallback(() => {
-    const id = activeEscalationIdRef.current;
-    const joined = humanJoinedRef.current;
-    activeEscalationIdRef.current = null;
-    if (!id || joined) return;
+    const id = claimPendingEscalationId(activeEscalationIdRef, humanJoinedRef.current);
+    if (!id) return;
     abandonEscalation(id).catch((err) => console.warn('Failed to abandon escalation:', err));
   }, []);
 

@@ -46,12 +46,16 @@ export async function sendAgentAssistUtterance({
   participant_name,
   participant_role,
   text,
+  end_user_participant = '',
+  human_agent_participant = '',
 }) {
   const res = await api.post('agent-assist/sessions/utterance', {
     conversation_name,
     participant_name,
     participant_role,
     text,
+    end_user_participant,
+    human_agent_participant,
   });
   return res.data;
 }

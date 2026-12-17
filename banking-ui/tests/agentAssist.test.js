@@ -19,9 +19,19 @@ import assert from 'node:assert/strict';
 
 import {
   appendLiveTranscriptEntry,
+  claimPendingEscalationId,
+  formatSafeLedgerAmount,
+  formatSafeMoney,
+  getTranscriptSpeakerPresentation,
   isAgentAssistUiEnabled,
+  isAttemptCurrent,
+  isNegativeMoney,
   mergeCompanionGuidanceCards,
+  mergeCompanionProactiveState,
+  partitionCompanionGuidanceCards,
   resolveHitlActionSpec,
+  resolveTakeoverDividerIndex,
+  shouldStopSpeechRestart,
 } from '../src/utils/agentAssistHelpers.js';
 
 // Covers: Stage2-UI-OptInFlag
@@ -87,8 +97,7 @@ test('resolveHitlActionSpec maps allowed action keys to labels', () => {
 });
 
 // Covers: Stage2-UI-PreserveParticipantsOnUpdate
-test('mergeCompanionProactiveState preserves participant names when partial update omits one', async () => {
-  const { mergeCompanionProactiveState } = await import('../src/utils/agentAssistHelpers.js');
+test('mergeCompanionProactiveState preserves participant names when partial update omits one', () => {
   const prev = {
     conversation_name: 'projects/p/locations/global/conversations/c1',
     end_user_participant: 'projects/p/locations/global/conversations/c1/participants/eu1',
@@ -115,10 +124,7 @@ test('mergeCompanionProactiveState preserves participant names when partial upda
 });
 
 // Covers: Stage2-UI-Act2SpeakerAlignmentAndDivider
-test('getTranscriptSpeakerPresentation places Customer left and Bank speakers right', async () => {
-  const { getTranscriptSpeakerPresentation, resolveTakeoverDividerIndex } = await import(
-    '../src/utils/agentAssistHelpers.js'
-  );
+test('getTranscriptSpeakerPresentation places Customer left and Bank speakers right', () => {
   assert.equal(getTranscriptSpeakerPresentation('user').side, 'left');
   assert.equal(getTranscriptSpeakerPresentation('user').label, 'Customer');
   assert.equal(getTranscriptSpeakerPresentation('human_agent').side, 'right');
@@ -141,8 +147,7 @@ test('getTranscriptSpeakerPresentation places Customer left and Bank speakers ri
 });
 
 // Covers: Stage2-UI-PartitionCompanionCards
-test('partitionCompanionGuidanceCards separates guidance cards and deduplicated action cards', async () => {
-  const { partitionCompanionGuidanceCards } = await import('../src/utils/agentAssistHelpers.js');
+test('partitionCompanionGuidanceCards separates guidance cards and deduplicated action cards', () => {
   const cards = [
     {
       title: 'Specialist Guidance',
@@ -171,13 +176,7 @@ test('partitionCompanionGuidanceCards separates guidance cards and deduplicated 
 });
 
 // Covers: PR335-MustFix1-SafeCanonicalMoneyAndNegativeFee
-test('safe Money helpers format canonical Money and never throw on malformed values', async () => {
-  const {
-    formatSafeLedgerAmount,
-    formatSafeMoney,
-    isNegativeMoney,
-  } = await import('../src/utils/agentAssistHelpers.js');
-
+test('safe Money helpers format canonical Money and never throw on malformed values', () => {
   assert.equal(formatSafeMoney({ amount_minor: 1100000, currency_code: 'USD' }), '$11,000.00');
   assert.equal(formatSafeMoney(null), '—');
   assert.equal(formatSafeMoney({}), '—');
@@ -193,9 +192,31 @@ test('safe Money helpers format canonical Money and never throw on malformed val
 });
 
 // Covers: PR335-MustFix2And3-AttemptTokenGuard
-test('isAttemptCurrent returns true only when mounted and attempt token matches', async () => {
-  const { isAttemptCurrent } = await import('../src/utils/agentAssistHelpers.js');
+test('isAttemptCurrent returns true only when mounted and attempt token matches', () => {
   assert.equal(isAttemptCurrent(3, 3, true), true);
   assert.equal(isAttemptCurrent(4, 3, true), false);
   assert.equal(isAttemptCurrent(3, 3, false), false);
+});
+
+// Covers: PR335-337Nit11-SpeechRestartCap
+test('shouldStopSpeechRestart caps persistent audio-capture and network errors', () => {
+  assert.equal(shouldStopSpeechRestart('not-allowed', 1, 3), true);
+  assert.equal(shouldStopSpeechRestart('service-not-allowed', 1, 3), true);
+  assert.equal(shouldStopSpeechRestart('audio-capture', 1, 3), false);
+  assert.equal(shouldStopSpeechRestart('audio-capture', 2, 3), false);
+  assert.equal(shouldStopSpeechRestart('audio-capture', 3, 3), true);
+  assert.equal(shouldStopSpeechRestart('network', 3, 3), true);
+  assert.equal(shouldStopSpeechRestart('no-speech', 10, 3), false);
+});
+
+// Covers: PR335-337Nit12-SingleFireAbandonClaim
+test('claimPendingEscalationId fires at most once and never after human join', () => {
+  const unjoinedRef = { current: 'esc-123' };
+  assert.equal(claimPendingEscalationId(unjoinedRef, false), 'esc-123');
+  assert.equal(unjoinedRef.current, null);
+  assert.equal(claimPendingEscalationId(unjoinedRef, false), null);
+
+  const joinedRef = { current: 'esc-456' };
+  assert.equal(claimPendingEscalationId(joinedRef, true), null);
+  assert.equal(joinedRef.current, null);
 });

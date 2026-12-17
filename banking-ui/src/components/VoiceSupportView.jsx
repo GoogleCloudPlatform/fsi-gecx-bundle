@@ -764,7 +764,7 @@ export default function VoiceSupportView({ customerProfile }) {
       let newStream = null;
       let newSourceNode = null;
       try {
-        if ((engine === 'livekit' || roomRef.current) && roomRef.current) {
+        if (roomRef.current) {
           await roomRef.current.switchActiveDevice('audioinput', selectedAudioInputId);
           if (cancelled) return;
           appliedAudioInputIdRef.current = selectedAudioInputId;
@@ -821,7 +821,7 @@ export default function VoiceSupportView({ customerProfile }) {
 
     async function swapSpeaker() {
       try {
-        if ((engine === 'livekit' || roomRef.current) && roomRef.current) {
+        if (roomRef.current) {
           await roomRef.current.switchActiveDevice('audiooutput', selectedAudioOutputId);
           if (cancelled) return;
           appliedAudioOutputIdRef.current = selectedAudioOutputId;

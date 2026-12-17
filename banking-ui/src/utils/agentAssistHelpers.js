@@ -156,3 +156,19 @@ export function formatSafeLedgerAmount(money, locale = 'en-US') {
 export function isAttemptCurrent(currentId, capturedId, isMounted) {
   return Boolean(isMounted && currentId === capturedId);
 }
+
+export function shouldStopSpeechRestart(errorCode, consecutiveErrors, maxErrors) {
+  if (errorCode === 'not-allowed' || errorCode === 'service-not-allowed') {
+    return true;
+  }
+  if ((errorCode === 'audio-capture' || errorCode === 'network') && consecutiveErrors >= maxErrors) {
+    return true;
+  }
+  return false;
+}
+
+export function claimPendingEscalationId(activeEscalationIdRef, humanJoined) {
+  const id = activeEscalationIdRef?.current || null;
+  if (activeEscalationIdRef) activeEscalationIdRef.current = null;
+  return !id || humanJoined ? null : id;
+}

@@ -90,6 +90,8 @@ export default function useSupervisorAgentAssist({ selectedEscalation, isConnect
         participant_name: participantName,
         participant_role: participantRole,
         text,
+        end_user_participant: state.end_user_participant || '',
+        human_agent_participant: state.human_agent_participant || '',
       });
       if (!isAttemptCurrent(sessionAttemptRef.current, attemptId, isMountedRef.current)) return;
       setCompanionState((prev) => (
@@ -194,8 +196,9 @@ export default function useSupervisorAgentAssist({ selectedEscalation, isConnect
   useEffect(() => {
     if (!isConnected || !agentAssistEnabled || !activeConversationName) return undefined;
     let cancelled = false;
+    let timer = null;
     const attemptId = sessionAttemptRef.current;
-    const poll = async () => {
+    const runPoll = async () => {
       try {
         const data = await pollAgentAssistSession({
           conversation_name: activeConversationName,
@@ -211,10 +214,17 @@ export default function useSupervisorAgentAssist({ selectedEscalation, isConnect
         if (!cancelled && isAttemptCurrent(sessionAttemptRef.current, attemptId, isMountedRef.current)) {
           console.error('Failed to poll Agent Assist session:', err);
         }
+      } finally {
+        if (!cancelled && isAttemptCurrent(sessionAttemptRef.current, attemptId, isMountedRef.current)) {
+          timer = window.setTimeout(runPoll, 3000);
+        }
       }
     };
-    const timer = window.setInterval(() => { void poll(); }, 3000);
-    return () => { cancelled = true; window.clearInterval(timer); };
+    timer = window.setTimeout(runPoll, 3000);
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
   }, [activeConversationName, activeEndUserParticipant, activeHumanAgentParticipant, agentAssistEnabled, isConnected]);
 
   const completeAssistSession = useCallback(() => {

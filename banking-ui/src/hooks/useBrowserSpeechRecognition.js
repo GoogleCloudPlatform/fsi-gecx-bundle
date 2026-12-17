@@ -15,14 +15,17 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
+import { shouldStopSpeechRestart } from '../utils/agentAssistHelpers.js';
 
 const RESTART_BACKOFF_MS = 300;
+const MAX_CONSECUTIVE_ERRORS = 3;
 
 export default function useBrowserSpeechRecognition({ enabled, language = 'en-US', onFinalTranscript }) {
   const [status, setStatus] = useState('idle');
   const [error, setError] = useState('');
   const onFinalRef = useRef(onFinalTranscript);
   const enabledRef = useRef(enabled);
+  const consecutiveErrorsRef = useRef(0);
 
   useEffect(() => {
     onFinalRef.current = onFinalTranscript;
@@ -30,6 +33,7 @@ export default function useBrowserSpeechRecognition({ enabled, language = 'en-US
   }, [enabled, onFinalTranscript]);
 
   useEffect(() => {
+    consecutiveErrorsRef.current = 0;
     if (!enabled) {
       setStatus('idle');
       setError('');
@@ -45,7 +49,7 @@ export default function useBrowserSpeechRecognition({ enabled, language = 'en-US
     }
 
     let cancelled = false;
-    let fatalError = false;
+    let stopped = false;
     let restartTimer = null;
     const recognition = new RecognitionCtor();
     recognition.continuous = true;
@@ -61,6 +65,9 @@ export default function useBrowserSpeechRecognition({ enabled, language = 'en-US
 
     recognition.onresult = (event) => {
       if (cancelled || !event?.results) return;
+      if (event.results.length > 0) {
+        consecutiveErrorsRef.current = 0;
+      }
       for (let i = event.resultIndex || 0; i < event.results.length; i += 1) {
         const result = event.results[i];
         if (!result?.isFinal) continue;
@@ -71,21 +78,28 @@ export default function useBrowserSpeechRecognition({ enabled, language = 'en-US
 
     recognition.onerror = (event) => {
       if (cancelled) return;
-      const code = event?.error || 'speech_error';
-      if (code === 'not-allowed' || code === 'service-not-allowed') {
-        fatalError = true;
+      const errCode = event?.error || 'speech_error';
+      if (errCode === 'audio-capture' || errCode === 'network') {
+        consecutiveErrorsRef.current += 1;
+      }
+      if (shouldStopSpeechRestart(errCode, consecutiveErrorsRef.current, MAX_CONSECUTIVE_ERRORS)) {
+        stopped = true;
         setStatus('error');
-        setError('Microphone speech recognition permission denied.');
-      } else if (code !== 'no-speech' && code !== 'aborted') {
+        setError(
+          errCode === 'not-allowed' || errCode === 'service-not-allowed'
+            ? 'Microphone speech recognition permission denied.'
+            : 'Speech recognition stopped after repeated audio/network errors.',
+        );
+      } else if (errCode !== 'no-speech' && errCode !== 'aborted') {
         setStatus('error');
-        setError(code);
+        setError(errCode);
       }
     };
 
     recognition.onend = () => {
-      if (cancelled || !enabledRef.current || fatalError) return;
+      if (cancelled || !enabledRef.current || stopped) return;
       restartTimer = window.setTimeout(() => {
-        if (cancelled || !enabledRef.current || fatalError) return;
+        if (cancelled || !enabledRef.current || stopped) return;
         try { recognition.start(); } catch { /* Ignore InvalidStateError if already started. */ }
       }, RESTART_BACKOFF_MS);
     };

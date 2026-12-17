@@ -123,7 +123,7 @@ export default function CompanionAssistPanel({
 
         {!isConnected ? (
           <div className="rounded-2xl border border-dashed border-slate-200 dark:border-slate-800 p-6 text-center text-xs text-slate-500 dark:text-slate-400">
-            Select an inbound escalation and click <span className="font-bold text-indigo-600 dark:text-indigo-400">Accept Takeover</span> to stream live SOP guidance, voice cues, and recommended actions.
+            Select an inbound escalation and click <span className="font-bold text-indigo-600 dark:text-indigo-400">Accept Takeover</span> to stream live SOP guidance, voice cues, and manual supervisor actions.
           </div>
         ) : (
           <>
@@ -183,18 +183,23 @@ export default function CompanionAssistPanel({
             )}
 
             <section className="space-y-2.5">
-              <div className="flex items-center justify-between">
-                <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
-                  <Zap className="w-3.5 h-3.5 text-indigo-500" />
-                  Recommended Action
-                </h3>
-                <span className={`text-[9px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded-full border ${
-                  allActionsExecuted
-                    ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/50'
-                    : 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800/50'
-                }`}>
-                  {allActionsExecuted ? 'EXECUTED' : 'ACTION REQUIRED'}
-                </span>
+              <div className="space-y-0.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                    <Zap className="w-3.5 h-3.5 text-indigo-500" />
+                    Manual Supervisor Actions
+                  </h3>
+                  <span className={`text-[9px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded-full border ${
+                    allActionsExecuted
+                      ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/50'
+                      : 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800/50'
+                  }`}>
+                    {allActionsExecuted ? 'EXECUTED' : 'ACTION REQUIRED'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Runs directly as a supervisor account action (not a customer-confirmed proposal).
+                </p>
               </div>
               {actionCards.length === 0 ? (
                 <p className="text-xs text-slate-500 dark:text-slate-400 italic">
