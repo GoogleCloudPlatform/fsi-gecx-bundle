@@ -85,14 +85,21 @@ _WHITESPACE_RE: re.Pattern[str] = re.compile(r"\s+")
 _MONEY_TOKEN_RE: re.Pattern[str] = re.compile(
     r"(?:\$\d{1,3}(?:,\d{3})*(?:\.\d{2})?|\$\d+(?:\.\d{2})?|(?<![\d.])\d+\.\d{2}(?![\d.]))"
 )
-# After Step 1 normalization, whitespace is single spaces and dashes are ASCII '-'.
+_CARD_SEP_PATTERN: str = (
+    r"(?: ?[,.;:/-]+ ?| )(?:(?i:uh|um|er)(?: ?[,.;:/-]+ ?| ))?"
+)
 _CARD_CANDIDATE_RE: re.Pattern[str] = re.compile(
-    r"(?<![\d$])\d+(?:(?: ?[,.;:/-]+ ?| )\d+)*(?!\d)"
+    rf"(?<![\d$])\d+(?:{_CARD_SEP_PATTERN}\d+)*(?!\d)"
 )
-_CARD_SEP_SPLIT_RE: re.Pattern[str] = re.compile(r"( ?[,.;:/-]+ ?| )")
+_CARD_SEP_SPLIT_RE: re.Pattern[str] = re.compile(rf"({_CARD_SEP_PATTERN})")
 _TRAILING_CARD_SECRET_RE: re.Pattern[str] = re.compile(
-    r"(?i)(?<![\d,$])(?:(?:0[1-9]|1[0-2])/(?:\d{4}|\d{2})(?!\d)|\d{3,4}(?!\d)(?!,\d{3})(?!\.\d)(?!\s+(?:dollars|usd|bucks|cents)\b))"
+    r"(?i)(?<![\d,$])(?:"
+    r"(?:0[1-9]|1[0-2])/(?:\d{4}|\d{2})(?!\d)"
+    r"|\d{3,4}(?!\d)(?!,\d{3})(?!\.\d)(?!\s+(?:dollars|usd|bucks|cents)\b)"
+    r"|\d(?:[ .,-]{1,3}(?:(?:uh|um|er)[ .,-]{1,3})?\d){2,3}(?!\d)(?!\s+(?:dollars|usd|bucks|cents)\b)"
+    r")"
 )
+_TRUNCATED_DIGIT_TAIL_RE: re.Pattern[str] = re.compile(r"[\d\s,.;:/-]+$")
 _SSN_RE: re.Pattern[str] = re.compile(
     r"(?<!\d)\d{3}(?: ?- ?|[ .])\d{2}(?: ?- ?|[ .])\d{4}(?!\d)"
 )
@@ -162,14 +169,44 @@ def _convert_spoken_digits_with_map(
 
         if not should_convert:
             _append_unchanged(m_start, m_end)
-        elif total_digits >= 3 and not _FILLER_WORD_RE.search(run_text):
-            joined: str = "".join(expanded_parts)
-            for ch in joined:
-                work_chars.append(ch)
-                orig_starts.append(m_start)
-                orig_ends.append(m_end)
-        else:
+        elif total_digits >= 6 or (total_digits >= 3 and not _FILLER_WORD_RE.search(run_text)):
+            # Collapse contiguous non-filler spoken runs to digits while keeping
+            # filler words ("uh"/"um"/"er") intact as group/CVV separators.
+            group_digits: list[str] = []
+            group_orig_start: int | None = None
+            group_orig_end: int = m_start
             local_pos: int = 0
+
+            def _flush_group() -> None:
+                nonlocal group_orig_start
+                if group_orig_start is None:
+                    return
+                for ch in "".join(group_digits):
+                    work_chars.append(ch)
+                    orig_starts.append(group_orig_start)
+                    orig_ends.append(group_orig_end)
+                group_digits.clear()
+                group_orig_start = None
+
+            for unit, digits in zip(units, expanded_parts, strict=True):
+                gap: str = run_text[local_pos : unit.start()]
+                if group_orig_start is not None and _FILLER_WORD_RE.search(gap):
+                    _flush_group()
+                    _append_unchanged(m_start + local_pos, m_start + unit.start())
+                elif group_orig_start is None and unit.start() > local_pos:
+                    _append_unchanged(m_start + local_pos, m_start + unit.start())
+
+                if group_orig_start is None:
+                    group_orig_start = m_start + unit.start()
+                group_digits.append(digits)
+                group_orig_end = m_start + unit.end()
+                local_pos = unit.end()
+
+            _flush_group()
+            if local_pos < len(run_text):
+                _append_unchanged(m_start + local_pos, m_end)
+        else:
+            local_pos = 0
             for unit, digits in zip(units, expanded_parts, strict=True):
                 if unit.start() > local_pos:
                     _append_unchanged(m_start + local_pos, m_start + unit.start())
@@ -272,11 +309,26 @@ def _blank_out(buf: list[str], start: int, end: int) -> None:
 def _apply_replacements(text: str, replacements: list[tuple[int, int, str]]) -> str:
     if not replacements:
         return text
+    sorted_reps: list[tuple[int, int, str]] = sorted(
+        replacements, key=lambda item: (item[0], -item[1])
+    )
+    merged: list[tuple[int, int, str]] = []
+    for start, end, token in sorted_reps:
+        if start >= end:
+            continue
+        if not merged or start >= merged[-1][1]:
+            merged.append((start, end, token))
+            continue
+        prev_start, prev_end, prev_token = merged[-1]
+        new_end: int = max(prev_end, end)
+        new_token: str = (
+            token if (end - start) > (prev_end - prev_start) else prev_token
+        )
+        merged[-1] = (prev_start, new_end, new_token)
+
     out: list[str] = []
     cursor: int = 0
-    for start, end, token in sorted(replacements, key=lambda item: (item[0], item[1])):
-        if start < cursor:
-            continue
+    for start, end, token in merged:
         out.append(text[cursor:start])
         out.append(token)
         cursor = end
@@ -309,10 +361,18 @@ def _mask_trailing_card_secrets_in_text(text: str) -> str:
     return "".join(out)
 
 
-def _mask_sensitive_text(raw_text: str) -> str:
+def _mask_sensitive_text(
+    raw_text: str, max_normalized_chars: int | None = None
+) -> str:
     normalized: str = _normalize_text(raw_text)
     if not normalized:
         return ""
+    if max_normalized_chars is not None and len(normalized) > max_normalized_chars:
+        normalized = _TRUNCATED_DIGIT_TAIL_RE.sub(
+            "", normalized[:max_normalized_chars]
+        ).strip()
+        if not normalized:
+            return ""
 
     work_text, orig_starts, orig_ends = _convert_spoken_digits_with_map(normalized)
     scan_buf: list[str] = list(work_text)
@@ -389,14 +449,16 @@ def _mask_sensitive_text(raw_text: str) -> str:
 
 def sanitize_transcript_text(text: str) -> str:
     """Mask sensitive numeric patterns and bound a single Act 1 transcript turn."""
-    return _mask_sensitive_text(text[: 4 * MAX_ACT1_TURN_CHARS])[:MAX_ACT1_TURN_CHARS].strip()
+    return _mask_sensitive_text(text, max_normalized_chars=4 * MAX_ACT1_TURN_CHARS)[
+        :MAX_ACT1_TURN_CHARS
+    ].strip()
 
 
 def sanitize_escalation_reason(raw_reason: str) -> str:
     """Clean control characters, mask sensitive digits, and bound escalation reason."""
-    return _mask_sensitive_text(raw_reason[: 4 * MAX_ESCALATION_REASON_LENGTH])[
-        :MAX_ESCALATION_REASON_LENGTH
-    ].strip()
+    return _mask_sensitive_text(
+        raw_reason, max_normalized_chars=4 * MAX_ESCALATION_REASON_LENGTH
+    )[:MAX_ESCALATION_REASON_LENGTH].strip()
 
 
 def _extract_cross_turn_card_spans(
@@ -418,69 +480,44 @@ def _extract_cross_turn_card_spans(
 
 
 def _mask_cross_turn_user_cards(turns: list[dict[str, str]]) -> list[dict[str, str]]:
-    """Mask card numbers split across up to 3 consecutive user turns (skipping non-user turns)."""
+    """Mask card numbers split across up to 3 consecutive user turns (skipping non-user and digit-free user turns)."""
     user_turn_indices: list[int] = [
         idx for idx, turn in enumerate(turns) if turn["author"] == "user"
     ]
-    turn_spans: dict[int, list[tuple[int, int, str]]] = {}
-    for idx in user_turn_indices:
-        spans: list[tuple[int, int, str]] = _extract_cross_turn_card_spans(
-            turns[idx]["text"]
-        )
-        if spans:
-            turn_spans[idx] = spans
+    flat: list[tuple[int, int, int, int, str]] = []
+    for u_idx, t_idx in enumerate(user_turn_indices):
+        for start, end, digits in _extract_cross_turn_card_spans(turns[t_idx]["text"]):
+            flat.append((u_idx, t_idx, start, end, digits))
 
     replacements_by_turn: dict[int, list[tuple[int, int, str]]] = {}
-    u_pos: int = 0
-    user_count: int = len(user_turn_indices)
-    while u_pos < user_count:
-        if user_turn_indices[u_pos] not in turn_spans:
-            u_pos += 1
-            continue
-        run_end: int = u_pos
-        while (
-            run_end + 1 < user_count
-            and user_turn_indices[run_end + 1] in turn_spans
-        ):
-            run_end += 1
-
-        # Flatten spans across consecutive digit-bearing user turns; u_idx tracks user-turn position.
-        flat: list[tuple[int, int, int, int, str]] = []
-        for u_idx in range(u_pos, run_end + 1):
-            t_idx: int = user_turn_indices[u_idx]
-            for start, end, digits in turn_spans[t_idx]:
-                flat.append((u_idx, t_idx, start, end, digits))
-
-        flat_idx: int = 0
-        while flat_idx < len(flat):
-            acc: str = ""
-            first_u_idx: int = flat[flat_idx][0]
-            best_end: int | None = None
-            for end_idx in range(flat_idx, len(flat)):
-                cur_u_idx: int = flat[end_idx][0]
-                if cur_u_idx - first_u_idx + 1 > _MAX_CROSS_TURN_USER_TURNS:
-                    break
-                acc += flat[end_idx][4]
-                if len(acc) > 19:
-                    break
-                if (
-                    cur_u_idx > first_u_idx
-                    and 13 <= len(acc) <= 19
-                    and _passes_luhn(acc)
-                ):
-                    best_end = end_idx + 1
-                    break
-            if best_end is not None:
-                for k in range(flat_idx, best_end):
-                    _, t_k, s_k, e_k, _ = flat[k]
-                    replacements_by_turn.setdefault(t_k, []).append(
-                        (s_k, e_k, "[REDACTED-CARD]")
-                    )
-                flat_idx = best_end
-            else:
-                flat_idx += 1
-
-        u_pos = run_end + 1
+    flat_idx: int = 0
+    while flat_idx < len(flat):
+        acc: str = ""
+        first_u_idx: int = flat[flat_idx][0]
+        best_end: int | None = None
+        for end_idx in range(flat_idx, len(flat)):
+            cur_u_idx: int = flat[end_idx][0]
+            if cur_u_idx - first_u_idx + 1 > _MAX_CROSS_TURN_USER_TURNS:
+                break
+            acc += flat[end_idx][4]
+            if len(acc) > 19:
+                break
+            if (
+                cur_u_idx > first_u_idx
+                and 13 <= len(acc) <= 19
+                and _passes_luhn(acc)
+            ):
+                best_end = end_idx + 1
+                break
+        if best_end is not None:
+            for k in range(flat_idx, best_end):
+                _, t_k, s_k, e_k, _ = flat[k]
+                replacements_by_turn.setdefault(t_k, []).append(
+                    (s_k, e_k, "[REDACTED-CARD]")
+                )
+            flat_idx = best_end
+        else:
+            flat_idx += 1
 
     if not replacements_by_turn:
         return turns

@@ -301,6 +301,31 @@ def test_sanitize_act1_transcript_masks_sensitive_digits_and_caps_turns_and_leng
         ("pin: 1, 2, 3, 4", "pin: [REDACTED]"),
         ("pin is 12-34", "pin is [REDACTED]"),
         ("uh my pin is uh one two uh three four", "uh my pin is uh [REDACTED]"),
+        ("4111 uh 1111 uh 1111 uh 1111", "[REDACTED-CARD]"),
+        (
+            "four one one one uh one one one one um one one one one one one one one",
+            "[REDACTED-CARD]",
+        ),
+        (
+            "four one one one, uh, one one one one, uh, one one one one, uh, one one one one",
+            "[REDACTED-CARD]",
+        ),
+        (
+            "my card is 8778 um nine three two eight, uh, seven nine two one 7427",
+            "my card is [REDACTED-CARD]",
+        ),
+        (
+            "4 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 7 3 1",
+            "[REDACTED-CARD] [REDACTED]",
+        ),
+        (
+            "4111 1111 1111 1111 uh 7 3 1",
+            "[REDACTED-CARD] uh [REDACTED]",
+        ),
+        (
+            "four one one one one one one one one one one one one one one one uh seven three one",
+            "[REDACTED-CARD] uh [REDACTED]",
+        ),
         (
             "My card 4111 1111 1111 1111 was charged 250 dollars",
             "My card [REDACTED-CARD] was charged 250 dollars",
@@ -438,6 +463,45 @@ def test_sanitize_act1_transcript_allowlists_authors_and_masks_cross_turn_cards(
         {"author": "user", "text": "My limit was $10,000.00"},
         {"author": "user", "text": "Please raise it to $18,000.00"},
     ]
+
+    with_digit_free_user_between = sanitize_act1_transcript(
+        [
+            {"author": "user", "text": "4111 1111"},
+            {"author": "user", "text": "sorry hold on"},
+            {"author": "user", "text": "1111 1111"},
+        ]
+    )
+    assert with_digit_free_user_between == [
+        {"author": "user", "text": "[REDACTED-CARD]"},
+        {"author": "user", "text": "sorry hold on"},
+        {"author": "user", "text": "[REDACTED-CARD]"},
+    ]
+
+
+# Covers: Issue337-FillerRound-NormalizeBeforeTruncateAndOverlapMerge
+def test_normalize_before_truncate_and_apply_replacements_overlap_merge() -> None:
+    from utils.ces_escalation_parser import (
+        _apply_replacements,
+        sanitize_transcript_text,
+    )
+
+    leading_spaces_card: str = (" " * 1990) + "4111 1111 1111 1111"
+    cleaned_spaces: str = sanitize_transcript_text(leading_spaces_card)
+    assert cleaned_spaces == "[REDACTED-CARD]"
+    assert "4111" not in cleaned_spaces
+
+    boundary_card: str = ("a" * 1995) + " 4111 1111 1111 1111"
+    cleaned_boundary: str = sanitize_transcript_text(boundary_card)
+    assert "4111" not in cleaned_boundary
+    assert "1111" not in cleaned_boundary
+
+    assert (
+        _apply_replacements(
+            "0123456789abcdef",
+            [(2, 8, "[SHORT]"), (5, 13, "[REDACTED-CARD]"), (3, 6, "[INNER]")],
+        )
+        == "01[REDACTED-CARD]def"
+    )
 
 
 # Covers: Issue337-ReviewFollowup-LinearTimeAdversarialInput
