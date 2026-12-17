@@ -150,3 +150,36 @@ def test_append_act1_transcript_turn_merges_cumulative_hypotheses_cleanly() -> N
         {"author": "agent", "text": "Hi, I'm Nova. How can I help?"},
         {"author": "user", "text": "I need a human specialist."},
     ]
+
+
+# Covers: PR333-MustFix1-MintTokenAndFailureFallback
+def test_mint_gecx_handoff_token_sets_short_ttl_and_rejects_blank_creds() -> None:
+    import base64
+    import json
+    from services.voice_bidi_handoff import (
+        build_handoff_failure_events,
+        mint_gecx_handoff_token,
+    )
+
+    jwt_token: str = mint_gecx_handoff_token(
+        customer_id="cust-42",
+        room_name="gecx-handoff-sess42",
+        api_key="test-key-123",
+        api_secret="test-secret-0123456789abcdef0123456789abcdef",
+        ttl_minutes=15,
+    )
+    parts = jwt_token.split(".")
+    assert len(parts) == 3
+    padded = parts[1] + "=" * (-len(parts[1]) % 4)
+    claims = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+    assert claims["sub"] == "user-cust-42"
+    assert claims["video"]["room"] == "gecx-handoff-sess42"
+    assert claims["video"]["roomJoin"] is True
+    assert claims["exp"] - claims["nbf"] == 900
+
+    with pytest.raises(ValueError, match="LiveKit"):
+        mint_gecx_handoff_token("cust-42", "gecx-handoff-sess42", "   ", "secret", 15)
+
+    fallback_events = build_handoff_failure_events()
+    assert [e["type"] for e in fallback_events] == ["ERROR", "SESSION_END"]
+    assert fallback_events[1]["reason"] == "HANDOFF_PROVISIONING_FAILED"

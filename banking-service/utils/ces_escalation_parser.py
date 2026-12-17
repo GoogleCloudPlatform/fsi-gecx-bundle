@@ -16,7 +16,10 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 import re
+
+from livekit import api as lk_api
 
 from models.ces_escalation import CesEndSessionSignal, GecxHandoffRoomGrant
 
@@ -134,3 +137,30 @@ def append_act1_transcript_turn(
         turns[-1]["text"] = cleaned
         return
     turns.append({"author": author, "text": cleaned})
+
+
+def mint_gecx_handoff_token(
+    customer_id: str,
+    room_name: str,
+    api_key: str,
+    api_secret: str,
+    ttl_minutes: int,
+) -> str:
+    """Mint a short-lived customer-only LiveKit JWT for a GECX escalation room."""
+    cleaned_key: str = api_key.strip()
+    cleaned_secret: str = api_secret.strip()
+    if not cleaned_key or not cleaned_secret:
+        raise ValueError("LiveKit API credentials must be configured")
+    token: lk_api.AccessToken = lk_api.AccessToken(cleaned_key, cleaned_secret)
+    token.with_identity(f"user-{customer_id}")
+    token.with_ttl(timedelta(minutes=ttl_minutes))
+    token.with_grants(
+        lk_api.VideoGrants(
+            room_join=True,
+            room=room_name,
+            can_publish=True,
+            can_subscribe=True,
+            can_publish_data=True,
+        )
+    )
+    return token.to_jwt()

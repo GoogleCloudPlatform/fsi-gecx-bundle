@@ -25,7 +25,11 @@ from fastapi import WebSocket, WebSocketDisconnect
 from utils.gcp import get_project_id
 from utils.log_safety import stable_log_reference
 from services.ces_session_bootstrap import build_ces_session_bootstrap
-from services.voice_bidi_handoff import empty_end_session_signal, resolve_terminal_voice_event
+from services.voice_bidi_handoff import (
+    build_handoff_failure_events,
+    empty_end_session_signal,
+    resolve_terminal_voice_event,
+)
 from services.voice_diagnostics import ces_diagnostics
 from services.voice_language import ces_language_event
 from services.ces_session_capability import mint_ces_session_capability
@@ -411,6 +415,7 @@ class VoiceBidiSession:
                 agent_turn_committed = True
                 end_signal = empty_end_session_signal()
                 session_end_forwarded = False
+                terminal_attempted = False
                 provider_messages = gecx_ws.__aiter__()
                 try:
                     while True:
@@ -501,36 +506,14 @@ class VoiceBidiSession:
                             transport_stats["recognition_results"] += 1
                             user_transcript = recognition_result.get("transcript", "")
                             if user_transcript:
-                                pending_speech_started_at = transport_stats[
-                                    "pending_speech_started_at"
-                                ]
+                                pending_speech_started_at = transport_stats["pending_speech_started_at"]
                                 if pending_speech_started_at is not None:
-                                    recognition_lag_ms = round(
-                                        (
-                                            time.monotonic()
-                                            - pending_speech_started_at
-                                        )
-                                        * 1000
-                                    )
-                                    transport_stats["max_recognition_lag_ms"] = max(
-                                        transport_stats[
-                                            "max_recognition_lag_ms"
-                                        ],
-                                        recognition_lag_ms,
-                                    )
+                                    recognition_lag_ms = round((time.monotonic() - pending_speech_started_at) * 1000)
+                                    transport_stats["max_recognition_lag_ms"] = max(transport_stats["max_recognition_lag_ms"], recognition_lag_ms)
                                     if recognition_lag_ms > 5_000:
-                                        transport_stats[
-                                            "recognition_lag_over_5s"
-                                        ] += 1
-                                        logger.warning(
-                                            "CES recognition lag exceeded threshold "
-                                            "customer_ref=%s lag_ms=%d",
-                                            self.bootstrap.customer_ref,
-                                            recognition_lag_ms,
-                                        )
-                                    transport_stats[
-                                        "pending_speech_started_at"
-                                    ] = None
+                                        transport_stats["recognition_lag_over_5s"] += 1
+                                        logger.warning("CES recognition lag exceeded threshold customer_ref=%s lag_ms=%d", self.bootstrap.customer_ref, recognition_lag_ms)
+                                    transport_stats["pending_speech_started_at"] = None
                                 append_act1_transcript_turn(act1_transcript, "user", user_transcript, True)
                                 await self.gecx_to_client_queue.put(
                                     {
@@ -551,9 +534,7 @@ class VoiceBidiSession:
                             agent_transcript = ""
                             agent_transcript_id = None
                             agent_turn_committed = True
-                            logger.info(
-                                f"Barge-in interruption signal received from GECX: {interruption_signal}"
-                            )
+                            logger.info(f"Barge-in interruption signal received from GECX: {interruption_signal}")
                             await self.gecx_to_client_queue.put({"type": "INTERRUPT"})
 
                         frame_end = parse_ces_end_session_frame(response, session_output if isinstance(session_output, dict) else {})
@@ -564,24 +545,29 @@ class VoiceBidiSession:
                             logger.info("CES end-session signal received reason=%s escalated=%s; draining output.", end_signal.reason or "unspecified", end_signal.session_escalated)
 
                         if provider_end_received.is_set() and turn_completed:
-                            terminal_event = await resolve_terminal_voice_event(end_signal, self.customer_id, self.session_id, app_id, list(act1_transcript))
-                            await self.gecx_to_client_queue.put(terminal_event)
+                            terminal_attempted = True
+                            await self.gecx_to_client_queue.put(await resolve_terminal_voice_event(end_signal, self.customer_id, self.session_id, app_id, list(act1_transcript)))
                             session_end_forwarded = True
                             break
                         if "goAway" in response or "go_away" in response:
                             transport_stats["provider_end_signal"] = "go_away"
                             logger.info("CES go-away signal received.")
-                            await self.gecx_to_client_queue.put(
-                                {"type": "SESSION_END", "reason": "CES_GO_AWAY"}
-                            )
+                            terminal_attempted = True
+                            session_end_forwarded = True
+                            await self.gecx_to_client_queue.put({"type": "SESSION_END", "reason": "CES_GO_AWAY"})
                             break
+                    if provider_end_received.is_set() and not terminal_attempted:
+                        terminal_attempted = True
+                        await self.gecx_to_client_queue.put(await resolve_terminal_voice_event(end_signal, self.customer_id, self.session_id, app_id, list(act1_transcript)))
+                        session_end_forwarded = True
                 except Exception as ex:
                     logger.error(f"Error in read_from_gecx: {ex}")
+                    if provider_end_received.is_set() and not session_end_forwarded:
+                        session_end_forwarded = True
+                        for failure_event in build_handoff_failure_events():
+                            await self.gecx_to_client_queue.put(failure_event)
                 finally:
                     try:
-                        if provider_end_received.is_set() and not session_end_forwarded:
-                            terminal_event = await resolve_terminal_voice_event(end_signal, self.customer_id, self.session_id, app_id, list(act1_transcript))
-                            await self.gecx_to_client_queue.put(terminal_event)
                         finished_at = time.monotonic()
                         first_input_at = transport_stats["first_browser_input_at"]
                         last_input_at = transport_stats["last_browser_input_at"]

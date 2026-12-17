@@ -22,8 +22,19 @@ from sqlalchemy.orm import Session
 
 from models.ces_escalation import CesEndSessionSignal, GecxHandoffRoomGrant
 from services.support import SupportService
-from utils.ces_escalation_parser import build_voice_terminal_event
+from utils.ces_escalation_parser import (
+    build_voice_terminal_event,
+    mint_gecx_handoff_token,
+)
 from utils.database import SessionLocal
+
+__all__ = [
+    "build_handoff_failure_events",
+    "empty_end_session_signal",
+    "mint_gecx_handoff_token",
+    "provision_gecx_handoff",
+    "resolve_terminal_voice_event",
+]
 
 
 def empty_end_session_signal() -> CesEndSessionSignal:
@@ -33,6 +44,17 @@ def empty_end_session_signal() -> CesEndSessionSignal:
         session_escalated=False,
         reason="",
     )
+
+
+def build_handoff_failure_events() -> list[dict[str, str]]:
+    """Return the deterministic client-safe error and close frames on handoff failure."""
+    return [
+        {
+            "type": "ERROR",
+            "message": "Unable to transfer to a human specialist right now. Please try again.",
+        },
+        {"type": "SESSION_END", "reason": "HANDOFF_PROVISIONING_FAILED"},
+    ]
 
 
 def provision_gecx_handoff(

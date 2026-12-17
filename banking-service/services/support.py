@@ -24,7 +24,10 @@ from models.ces_escalation import GecxHandoffRoomGrant
 from models.support import Escalation
 from repositories.accounts import AccountsRepository
 from repositories.support import SupportRepository
-from utils.ces_escalation_parser import build_gecx_handoff_room_name
+from utils.ces_escalation_parser import (
+    build_gecx_handoff_room_name,
+    mint_gecx_handoff_token,
+)
 from utils.log_safety import stable_log_reference
 
 logger = logging.getLogger(__name__)
@@ -244,8 +247,18 @@ class SupportService:
         reason: str,
         transcript: list[dict[str, str]],
     ) -> GecxHandoffRoomGrant:
-        """Persist a PENDING escalation and mint a customer-only LiveKit room token."""
+        """Mint a LiveKit token first, then idempotently persist a PENDING escalation."""
         room_name: str = build_gecx_handoff_room_name(session_id)
+        livekit_token: str = mint_gecx_handoff_token(
+            customer_id, room_name, LIVEKIT_API_KEY, LIVEKIT_API_SECRET, 15
+        )
+        existing: Escalation | None = self.repo.get_pending_by_room(room_name)
+        if existing is not None and existing.customer_id == customer_id:
+            return GecxHandoffRoomGrant(
+                escalation_id=str(existing.id),
+                room_name=room_name,
+                livekit_token=livekit_token,
+            )
         escalation: Escalation = Escalation(
             room_name=room_name,
             customer_id=customer_id,
@@ -263,22 +276,8 @@ class SupportService:
                 type(exc).__name__,
             )
             raise
-
-        token: lk_api.AccessToken = lk_api.AccessToken(
-            LIVEKIT_API_KEY, LIVEKIT_API_SECRET
-        )
-        token.with_identity(f"user-{customer_id}")
-        token.with_grants(
-            lk_api.VideoGrants(
-                room_join=True,
-                room=room_name,
-                can_publish=True,
-                can_subscribe=True,
-                can_publish_data=True,
-            )
-        )
         return GecxHandoffRoomGrant(
             escalation_id=str(escalation.id),
             room_name=room_name,
-            livekit_token=token.to_jwt(),
+            livekit_token=livekit_token,
         )
