@@ -20,9 +20,17 @@ from sqlalchemy.orm import Session
 from livekit import api as lk_api
 
 from models.authentication import ValidatedToken
+from models.ces_escalation import GecxHandoffRoomGrant
 from models.support import Escalation
 from repositories.accounts import AccountsRepository
 from repositories.support import SupportRepository
+from utils.ces_escalation_parser import (
+    DEFAULT_ESCALATION_REASON,
+    build_gecx_handoff_room_name,
+    mint_gecx_handoff_token,
+    sanitize_act1_transcript,
+    sanitize_escalation_reason,
+)
 from utils.log_safety import stable_log_reference
 
 logger = logging.getLogger(__name__)
@@ -234,3 +242,47 @@ class SupportService:
                 "Failed to abandon escalation error_type=%s", type(exc).__name__
             )
             raise HTTPException(status_code=500, detail="Database write error.")
+
+    def create_gecx_handoff(
+        self,
+        customer_id: str,
+        session_id: str,
+        reason: str,
+        transcript: list[dict[str, str]],
+    ) -> GecxHandoffRoomGrant:
+        """Mint a LiveKit token first, then idempotently persist a PENDING escalation."""
+        room_name: str = build_gecx_handoff_room_name(session_id)
+        livekit_token: str = mint_gecx_handoff_token(
+            customer_id, room_name, LIVEKIT_API_KEY, LIVEKIT_API_SECRET, 15
+        )
+        existing: Escalation | None = self.repo.get_pending_by_room(room_name)
+        if existing is not None and existing.customer_id == customer_id:
+            return GecxHandoffRoomGrant(
+                escalation_id=str(existing.id),
+                room_name=room_name,
+                livekit_token=livekit_token,
+            )
+        cleaned_reason: str = sanitize_escalation_reason(reason) or DEFAULT_ESCALATION_REASON
+        cleaned_transcript: list[dict[str, str]] = sanitize_act1_transcript(transcript)
+        escalation: Escalation = Escalation(
+            room_name=room_name,
+            customer_id=customer_id,
+            reason=cleaned_reason,
+            status="PENDING",
+            transcript=cleaned_transcript,
+        )
+        try:
+            self.repo.save(escalation)
+            self.db.commit()
+        except Exception as exc:
+            self.db.rollback()
+            logger.error(
+                "Failed to persist GECX handoff escalation error_type=%s",
+                type(exc).__name__,
+            )
+            raise
+        return GecxHandoffRoomGrant(
+            escalation_id=str(escalation.id),
+            room_name=room_name,
+            livekit_token=livekit_token,
+        )
