@@ -31,7 +31,7 @@ dependencies = [
     "google-adk==2.3.0",
     "joserfc==1.6.8",
     "google-cloud-secret-manager==2.27.0",
-    "fastmcp==3.2.4",
+    "fastmcp==3.4.10",
     "cachetools==7.0.6",
     "greenlet>=3.0.0",
     "secretstorage>=3.2",
