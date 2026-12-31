@@ -28,7 +28,7 @@ dependencies = [
     "google-cloud-bigquery==3.41.0",
     "httpx==0.28.1",
     "python-dotenv==1.2.2",
-    "google-adk==2.3.0",
+    "google-adk==2.5.0",
     "joserfc==1.6.8",
     "google-cloud-secret-manager==2.27.0",
     "fastmcp==3.2.4",
